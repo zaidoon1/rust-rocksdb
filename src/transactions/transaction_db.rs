@@ -1471,7 +1471,7 @@ impl TransactionDB<MultiThreaded> {
     /// Implementation for property_value et al methods.
     ///
     /// `name` is the name of the property.  It will be converted into a CString
-    /// and passed to `get_property` as argument.  `get_property` reads the
+    /// and passed to `get_property` as an argument. `get_property` reads the
     /// specified property and either returns NULL or a pointer to a C allocated
     /// string; this method takes ownership of that string and will free it at
     /// the end. That string is parsed using `parse` callback which produces

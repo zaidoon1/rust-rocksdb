@@ -22,7 +22,6 @@ use crate::{
 };
 
 use libc::{c_char, c_int, c_uchar, c_void};
-use std::ffi::CString;
 use std::ops::BitOr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -564,14 +563,7 @@ impl BackupEngineOptions {
     /// Initializes `BackupEngineOptions` with the directory to be used for storing/accessing the
     /// backup files.
     pub fn new<P: AsRef<Path>>(backup_dir: P) -> Result<Self, Error> {
-        let backup_dir = backup_dir.as_ref();
-        let c_backup_dir = CString::new(backup_dir.to_string_lossy().as_bytes()).map_err(|_| {
-            Error::new(
-                "Failed to convert backup_dir to CString \
-                     when constructing BackupEngineOptions"
-                    .to_owned(),
-            )
-        })?;
+        let c_backup_dir = to_cpath(backup_dir)?;
 
         unsafe {
             let opts = ffi::rocksdb_backup_engine_options_create(c_backup_dir.as_ptr());

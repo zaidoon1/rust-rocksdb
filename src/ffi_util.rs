@@ -131,6 +131,18 @@ pub(crate) fn to_cpath<P: AsRef<Path>>(path: P) -> Result<CString, Error> {
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn to_cpath_preserves_non_utf8_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = Path::new(&OsString::from_vec(b"rocksdb-\xff".to_vec())).to_path_buf();
+    let cpath = to_cpath(&path).unwrap();
+
+    assert_eq!(path.as_os_str().as_bytes(), cpath.as_bytes());
+}
+
 /// Calls a RocksDB C API function that returns an error as a pointer to a C string as the last
 /// argument. The C function result is converted into `Result<T, Error>`. This ensures the error
 /// message pointer is not leaked. See [`convert_rocksdb_error`] for details.

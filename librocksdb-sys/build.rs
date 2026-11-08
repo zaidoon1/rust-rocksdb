@@ -1273,14 +1273,18 @@ mod vendor {
     }
 
     /// Read `rocksdb_lib_sources.txt`, drop the pre-generated
-    /// `build_version.cc`, and apply the OS-specific source filter.
+    /// `build_version.cc` and the unused `fault_injection_fs.cc` test helper,
+    /// and apply the OS-specific source filter.
     fn collect_sources(target: &Target, layout: SourceLayout) -> Vec<&'static str> {
         let sources = include_str!("rocksdb_lib_sources.txt")
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             // We ship our own build_version.cc; the upstream one needs git.
-            .filter(|f| *f != "util/build_version.cc");
+            .filter(|f| *f != "util/build_version.cc")
+            // Test helper. The library only references it under `#ifndef NDEBUG`,
+            // and the vendored build always defines NDEBUG.
+            .filter(|f| *f != "utilities/fault_injection_fs.cc");
 
         let mut out: Vec<&'static str> = match layout {
             SourceLayout::Posix => sources.collect(),

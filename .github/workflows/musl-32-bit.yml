@@ -1,0 +1,147 @@
+name: 32-bit musl
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+
+# Every other job builds for a 64-bit target, so nothing caught code that only
+# compiles or only works where `usize` is 64 bits. `build.rs` already special
+# cases 32-bit targets (no `__uint128_t`, `_FILE_OFFSET_BITS=64`), and this is
+# what exercises those branches. i686 binaries run on the x86_64 runner, so that
+# target is tested. ARMv7 is a build check only, since nothing here can run it.
+jobs:
+  musl-32-bit:
+    name: ${{ matrix.target }}
+    # Pinned for `clang-18`/`llvm-18-dev`: bindgen links libclang on the host,
+    # and the step below asks `llvm-config-18` where it is.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # SHA256 digests of the release assets, from the GitHub Releases API.
+          - target: i686-unknown-linux-musl
+            sha256: "24f548c30ace64b4d1ee0060c6520852f32e57015b9288a99ae8a808265a780b"
+          - target: armv7-unknown-linux-musleabihf
+            sha256: "058ac886ebd05a4dae9da53e1af9c2894926b98c5d6ab57f163ba953af51ce59"
+
+    env:
+      TARGET: ${{ matrix.target }}
+      # cross-tools/musl-cross toolchains extract to /opt/x-tools/<triple>.
+      # Update the release tag and the digests above together.
+      XTOOLS_RELEASE: "20260515"
+      XTOOLS_SHA256: ${{ matrix.sha256 }}
+      XTOOLS_ROOT: /opt/x-tools/${{ matrix.target }}
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Identify the runner image
+        id: image
+        uses: ./.github/actions/runner-image
+
+      - name: Install rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ env.TARGET }}
+          cache-key: ${{ steps.image.outputs.id }}-${{ env.TARGET }}-${{ env.XTOOLS_RELEASE }}
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-18-dev llvm-18-dev
+
+      # The archive is checked against the digest pinned above, so swapping it
+      # out upstream needs a reviewed change here.
+      - name: Cache musl cross toolchain
+        id: cache-xtools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/x-tools
+          key: xtools-${{ env.TARGET }}-${{ env.XTOOLS_RELEASE }}-${{ env.XTOOLS_SHA256 }}
+
+      - name: Download musl cross toolchain
+        if: steps.cache-xtools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          base="https://github.com/cross-tools/musl-cross/releases/download/${XTOOLS_RELEASE}"
+          curl -fL --retry 5 --retry-all-errors -o /tmp/tc.tar.xz "${base}/${TARGET}.tar.xz"
+          printf '%s  /tmp/tc.tar.xz\n' "$XTOOLS_SHA256" | sha256sum -c -
+          sudo mkdir -p /opt/x-tools
+          sudo tar -xf /tmp/tc.tar.xz -C /opt/x-tools
+
+      - name: Configure cross-compilation environment
+        run: |
+          set -euo pipefail
+          export PATH="$XTOOLS_ROOT/bin:$PATH"
+          echo "$XTOOLS_ROOT/bin" >> "$GITHUB_PATH"
+
+          # Ask the compiler for its sysroot instead of hardcoding the layout,
+          # which differs between toolchain releases.
+          SYSROOT="$("${TARGET}-gcc" -print-sysroot)"
+          if   [ -f "$SYSROOT/usr/include/stdint.h" ]; then INC="$SYSROOT/usr/include"
+          elif [ -f "$SYSROOT/include/stdint.h" ];     then INC="$SYSROOT/include"
+          else
+            echo "::error::stdint.h not found under $SYSROOT"
+            exit 1
+          fi
+          echo "sysroot: $SYSROOT headers: $INC"
+
+          target_env="${TARGET//-/_}"
+          target_upper="$(printf '%s' "$target_env" | tr '[:lower:]' '[:upper:]')"
+          {
+            # The cc crate builds RocksDB's C++ with the cross toolchain.
+            echo "CC_${target_env}=${TARGET}-gcc"
+            echo "CXX_${target_env}=${TARGET}-g++"
+            echo "AR_${target_env}=${TARGET}-ar"
+            echo "RANLIB_${target_env}=${TARGET}-ranlib"
+            # Link with the cross driver so -lstdc++ finds the target's
+            # libstdc++.a and not the host's.
+            echo "CARGO_TARGET_${target_upper}_LINKER=${TARGET}-gcc"
+            # bindgen runs on the host, so point libclang at the musl headers.
+            echo "BINDGEN_EXTRA_CLANG_ARGS_${target_env}=--sysroot=$SYSROOT -I$INC --target=$TARGET"
+          } >> "$GITHUB_ENV"
+
+          libclang_dir="$(llvm-config-18 --libdir)"
+          if [ ! -f "$libclang_dir/libclang.so" ]; then
+            echo "::error::libclang.so not found in $libclang_dir"
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          "${TARGET}-gcc" --version
+          stdcxx="$("${TARGET}-g++" -print-file-name=libstdc++.a)"
+          echo "libstdc++.a -> $stdcxx"
+          if [[ "$stdcxx" != /* || ! -f "$stdcxx" ]]; then
+            echo "::error::toolchain has no target libstdc++.a"
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --workspace --target "$TARGET" --all-targets
+
+      - name: Test
+        if: matrix.target == 'i686-unknown-linux-musl'
+        run: cargo test --workspace --target "$TARGET"

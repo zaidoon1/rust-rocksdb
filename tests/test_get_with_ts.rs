@@ -39,7 +39,7 @@ fn ts_options() -> Options {
 }
 
 /// Read options that read as of `ts`.
-fn read_at(ts: u64) -> ReadOptions {
+fn read_at(ts: u64) -> ReadOptions<'static> {
     let mut ro = ReadOptions::default();
     ro.set_timestamp(ts.to_le_bytes());
     ro

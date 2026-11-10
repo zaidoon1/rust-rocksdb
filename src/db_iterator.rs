@@ -32,20 +32,20 @@ pub type DBRawIterator<'a> = DBRawIteratorWithThreadMode<'a, DB>;
 /// options borrow one static object that is never mutated or dropped, so they
 /// need no owner at all. Every other constructor makes one iterator from one
 /// options object and keeps it outright.
-pub(crate) enum IterReadOptions {
-    Owned(ReadOptions),
-    Shared(Arc<ReadOptions>),
-    Static(&'static ReadOptions),
+pub(crate) enum IterReadOptions<'a> {
+    Owned(ReadOptions<'a>),
+    Shared(Arc<ReadOptions<'a>>),
+    Static(&'static ReadOptions<'static>),
 }
 
-impl IterReadOptions {
+impl<'a> IterReadOptions<'a> {
     #[inline]
     pub(crate) fn as_ptr(&self) -> *mut ffi::rocksdb_readoptions_t {
         self.read_options().inner
     }
 
     #[inline]
-    fn read_options(&self) -> &ReadOptions {
+    fn read_options(&self) -> &ReadOptions<'a> {
         match self {
             Self::Owned(readopts) => readopts,
             Self::Shared(readopts) => readopts,
@@ -54,20 +54,20 @@ impl IterReadOptions {
     }
 }
 
-impl From<ReadOptions> for IterReadOptions {
-    fn from(readopts: ReadOptions) -> Self {
+impl<'a> From<ReadOptions<'a>> for IterReadOptions<'a> {
+    fn from(readopts: ReadOptions<'a>) -> Self {
         Self::Owned(readopts)
     }
 }
 
-impl From<Arc<ReadOptions>> for IterReadOptions {
-    fn from(readopts: Arc<ReadOptions>) -> Self {
+impl<'a> From<Arc<ReadOptions<'a>>> for IterReadOptions<'a> {
+    fn from(readopts: Arc<ReadOptions<'a>>) -> Self {
         Self::Shared(readopts)
     }
 }
 
-impl From<&'static ReadOptions> for IterReadOptions {
-    fn from(readopts: &'static ReadOptions) -> Self {
+impl From<&'static ReadOptions<'static>> for IterReadOptions<'_> {
+    fn from(readopts: &'static ReadOptions<'static>) -> Self {
         Self::Static(readopts)
     }
 }
@@ -137,7 +137,7 @@ pub struct DBRawIteratorWithThreadMode<'a, D: DBAccess> {
     ///
     /// This is deliberately not an `Option`. An iterator without its options
     /// is the bug in issue #660, so the type does not let one be built.
-    readopts: IterReadOptions,
+    readopts: IterReadOptions<'a>,
 
     db: PhantomData<&'a D>,
 }
@@ -146,7 +146,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     /// Unlike [`new_cf`](Self::new_cf), the `db` borrow is not tied to `'a`.
     /// That is what lets [`OwnedPrefixProber::with_opts`](crate::OwnedPrefixProber::with_opts)
     /// build a `'static` iterator, so tying it would break that caller.
-    pub(crate) fn new(db: &D, readopts: impl Into<IterReadOptions>) -> Self {
+    pub(crate) fn new(db: &D, readopts: impl Into<IterReadOptions<'a>>) -> Self {
         let readopts = readopts.into();
         let inner = unsafe { db.create_iterator(readopts.read_options()) };
         Self::from_inner(inner, readopts)
@@ -155,7 +155,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     pub(crate) fn new_cf(
         db: &'a D,
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
-        readopts: impl Into<IterReadOptions>,
+        readopts: impl Into<IterReadOptions<'a>>,
     ) -> Self {
         let readopts = readopts.into();
         let inner = unsafe { db.create_iterator_cf(cf_handle, readopts.read_options()) };
@@ -172,7 +172,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     pub(crate) fn new_cf_detached(
         db: &D,
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
-        readopts: impl Into<IterReadOptions>,
+        readopts: impl Into<IterReadOptions<'a>>,
     ) -> Self {
         let readopts = readopts.into();
         let inner = unsafe { db.create_iterator_cf(cf_handle, readopts.read_options()) };
@@ -181,7 +181,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
 
     pub(crate) fn from_inner(
         inner: *mut ffi::rocksdb_iterator_t,
-        readopts: impl Into<IterReadOptions>,
+        readopts: impl Into<IterReadOptions<'a>>,
     ) -> Self {
         // This unwrap will never fail since rocksdb_create_iterator and
         // rocksdb_create_iterator_cf functions always return non-null. They
@@ -197,7 +197,10 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
 
     pub(crate) fn into_inner(
         self,
-    ) -> (std::ptr::NonNull<ffi::rocksdb_iterator_t>, IterReadOptions) {
+    ) -> (
+        std::ptr::NonNull<ffi::rocksdb_iterator_t>,
+        IterReadOptions<'a>,
+    ) {
         let value = ManuallyDrop::new(self);
         // SAFETY: value won't be used beyond this point
         let inner = unsafe { std::ptr::read(&raw const value.inner) };
@@ -688,14 +691,14 @@ pub enum IteratorMode<'a> {
 }
 
 impl<'a, D: DBAccess> DBIteratorWithThreadMode<'a, D> {
-    pub(crate) fn new(db: &D, readopts: ReadOptions, mode: IteratorMode) -> Self {
+    pub(crate) fn new(db: &D, readopts: ReadOptions<'a>, mode: IteratorMode) -> Self {
         Self::from_raw(DBRawIteratorWithThreadMode::new(db, readopts), mode)
     }
 
     pub(crate) fn new_cf(
         db: &'a D,
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'a>,
         mode: IteratorMode,
     ) -> Self {
         Self::from_raw(

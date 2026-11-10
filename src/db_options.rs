@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::{NonNull, null_mut};
@@ -385,8 +386,45 @@ pub struct BlockBasedOptions {
     outlive: BlockBasedOptionsMustOutliveDB,
 }
 
-pub struct ReadOptions {
+/// Options for a single read or for an iterator.
+///
+/// The lifetime `'a` is the borrow of the snapshot passed to
+/// [`set_snapshot`](Self::set_snapshot). It keeps that snapshot alive for as
+/// long as these options, and any iterator made from them, exist. Options
+/// without a snapshot can have any lifetime, including `'static`.
+///
+/// So the snapshot cannot be released while the options still point at it:
+///
+/// ```compile_fail,E0597
+/// use rust_rocksdb::{DB, ReadOptions};
+///
+/// let db = DB::open_default("foo").unwrap();
+/// let mut readopts = ReadOptions::default();
+/// {
+///     let snapshot = db.snapshot();
+///     readopts.set_snapshot(&snapshot);
+/// }
+/// let _ = db.get_opt(b"key", &readopts);
+/// ```
+///
+/// and an iterator made from them cannot outlive it either:
+///
+/// ```compile_fail,E0597
+/// use rust_rocksdb::{DB, ReadOptions};
+///
+/// let db = DB::open_default("foo").unwrap();
+/// let _iter = {
+///     let snapshot = db.snapshot();
+///     let mut readopts = ReadOptions::default();
+///     readopts.set_snapshot(&snapshot);
+///     db.raw_iterator_opt(readopts)
+/// };
+/// ```
+pub struct ReadOptions<'a> {
     pub(crate) inner: *mut ffi::rocksdb_readoptions_t,
+    // `rocksdb_readoptions_t` keeps a raw pointer to the snapshot set with
+    // `set_snapshot`, so the snapshot has to outlive these options.
+    snapshot: PhantomData<&'a ()>,
     // The `ReadOptions` owns a copy of the timestamp and iteration bounds.
     // This is necessary to ensure the pointers we pass over the FFI live as
     // long as the `ReadOptions`. This way, when performing the read operation,
@@ -447,7 +485,7 @@ unsafe impl Send for LruCacheOptions {}
 unsafe impl Send for FlushOptions {}
 unsafe impl Send for BlockBasedOptions {}
 unsafe impl Send for CuckooTableOptions {}
-unsafe impl Send for ReadOptions {}
+unsafe impl Send for ReadOptions<'_> {}
 unsafe impl Send for IngestExternalFileOptions {}
 unsafe impl Send for CompactOptions {}
 unsafe impl Send for ImportColumnFamilyOptions {}
@@ -461,7 +499,7 @@ unsafe impl Sync for LruCacheOptions {}
 unsafe impl Sync for FlushOptions {}
 unsafe impl Sync for BlockBasedOptions {}
 unsafe impl Sync for CuckooTableOptions {}
-unsafe impl Sync for ReadOptions {}
+unsafe impl Sync for ReadOptions<'_> {}
 unsafe impl Sync for IngestExternalFileOptions {}
 unsafe impl Sync for CompactOptions {}
 unsafe impl Sync for ImportColumnFamilyOptions {}
@@ -543,7 +581,7 @@ impl Drop for LruCacheOptions {
     }
 }
 
-impl Drop for ReadOptions {
+impl Drop for ReadOptions<'_> {
     fn drop(&mut self) {
         unsafe {
             ffi::rocksdb_readoptions_destroy(self.inner);
@@ -8505,11 +8543,7 @@ impl ReadIndex {
     }
 }
 
-impl ReadOptions {
-    // TODO add snapshot setting here
-    // TODO add snapshot wrapper structs with proper destructors;
-    // that struct needs an "iterator" impl too.
-
+impl<'a> ReadOptions<'a> {
     /// Specify whether the "data block"/"index block"/"filter block"
     /// read for this iteration should be cached in memory?
     /// Callers may wish to set this field to false for bulk scans.
@@ -8522,9 +8556,12 @@ impl ReadOptions {
     }
 
     /// Sets the snapshot which should be used for the read.
-    /// The snapshot must belong to the DB that is being read and must
-    /// not have been released.
-    pub fn set_snapshot<D: DBAccess>(&mut self, snapshot: &SnapshotWithThreadMode<D>) {
+    /// The snapshot must belong to the DB that is being read.
+    ///
+    /// The snapshot stays borrowed for as long as these options exist, so it
+    /// cannot be released while they, or an iterator made from them, are still
+    /// in use.
+    pub fn set_snapshot<D: DBAccess>(&mut self, snapshot: &'a SnapshotWithThreadMode<'_, D>) {
         unsafe {
             ffi::rocksdb_readoptions_set_snapshot(self.inner, snapshot.inner);
         }
@@ -9445,11 +9482,12 @@ impl ReadOptions {
     }
 }
 
-impl Default for ReadOptions {
+impl Default for ReadOptions<'_> {
     fn default() -> Self {
         unsafe {
             Self {
                 inner: ffi::rocksdb_readoptions_create(),
+                snapshot: PhantomData,
                 timestamp: None,
                 iter_start_ts: None,
                 iterate_upper_bound: None,

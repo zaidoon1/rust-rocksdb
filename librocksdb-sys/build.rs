@@ -30,11 +30,12 @@ mod x86;
 // =========================================================================
 
 /// On these platforms `jemalloc-sys` uses a prefixed jemalloc that cannot be
-/// linked together with RocksDB's own usage of jemalloc symbols.
-/// See <https://github.com/tikv/jemallocator/blob/f7adfca5aff272b43fd3ad896252b57fbbd9c72a/jemalloc-sys/src/env.rs#L24>.
+/// linked together with RocksDB's own usage of jemalloc symbols. This matches
+/// the upstream jemalloc list for targets that do not support unprefixed malloc.
+/// See <https://github.com/tikv/jemallocator/blob/0.7.0/jemalloc-sys/src/env.rs#L15-L25>.
 /// Additionally, FreeBSD comes with jemalloc out of the box, so we don't
 /// need to recompile it.
-const NO_JEMALLOC_TARGETS: &[&str] = &["android", "dragonfly", "darwin", "freebsd"];
+const NO_JEMALLOC_TARGETS: &[&str] = &["android", "dragonfly", "apple", "freebsd"];
 
 /// Default C++ standard used to build RocksDB. Can be overridden with
 /// `ROCKSDB_CXX_STD`.

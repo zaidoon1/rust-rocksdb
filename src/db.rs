@@ -72,11 +72,11 @@ use parking_lot::{Mutex, RwLock};
 // Using thread_local allows cheap reuse in the common "default options" path
 // without synchronization overhead. Callers who need non-defaults must pass
 // explicit options.
-thread_local! { static DEFAULT_READ_OPTS: ReadOptions = ReadOptions::default(); }
+thread_local! { static DEFAULT_READ_OPTS: ReadOptions<'static> = ReadOptions::default(); }
 thread_local! { static DEFAULT_WRITE_OPTS: WriteOptions = WriteOptions::default(); }
 thread_local! { static DEFAULT_FLUSH_OPTS: FlushOptions = FlushOptions::default(); }
 // Thread-local ReadOptions for hot prefix probes; preconfigured for prefix scans.
-thread_local! { static PREFIX_READ_OPTS: RefCell<ReadOptions> = RefCell::new({ let mut o = ReadOptions::default(); o.set_prefix_same_as_start(true); o }); }
+thread_local! { static PREFIX_READ_OPTS: RefCell<ReadOptions<'static>> = RefCell::new({ let mut o = ReadOptions::default(); o.set_prefix_same_as_start(true); o }); }
 
 /// Runs `f` with `ReadOptions` bounded to `prefix` and `prefix_same_as_start`
 /// enabled, reusing a thread-local instance when it is available.
@@ -200,8 +200,8 @@ impl GetIntoBufferResult {
 /// mutates or drops it once it is built: any number of threads can create
 /// iterators from it at once, and any pointer an iterator keeps into it stays
 /// valid.
-fn prefix_probe_read_opts() -> &'static ReadOptions {
-    static PREFIX_PROBE_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
+fn prefix_probe_read_opts() -> &'static ReadOptions<'static> {
+    static PREFIX_PROBE_READ_OPTS: LazyLock<ReadOptions<'static>> = LazyLock::new(|| {
         let mut opts = ReadOptions::default();
         opts.set_prefix_same_as_start(true);
         opts
@@ -304,11 +304,26 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     ///
     /// The prober owns `readopts` so that any buffers it points at, such as
     /// iterate bounds, stay alive for as long as the iterator.
-    pub fn with_opts(db: Arc<D>, readopts: ReadOptions) -> Self {
+    ///
+    /// The options have to be `'static`, so they cannot carry a snapshot. The
+    /// prober can outlive any snapshot, and RocksDB would keep reading it after
+    /// it was released:
+    ///
+    /// ```compile_fail,E0597
+    /// use std::sync::Arc;
+    /// use rust_rocksdb::{DB, OwnedPrefixProber, ReadOptions};
+    ///
+    /// let db = Arc::new(DB::open_default("foo").unwrap());
+    /// let snapshot = db.snapshot();
+    /// let mut readopts = ReadOptions::default();
+    /// readopts.set_snapshot(&snapshot);
+    /// let _prober = OwnedPrefixProber::with_opts(Arc::clone(&db), readopts);
+    /// ```
+    pub fn with_opts(db: Arc<D>, readopts: ReadOptions<'static>) -> Self {
         Self::build(db, readopts)
     }
 
-    fn build(db: Arc<D>, readopts: impl Into<IterReadOptions>) -> Self {
+    fn build(db: Arc<D>, readopts: impl Into<IterReadOptions<'static>>) -> Self {
         // A `'static` iterator stores no dangling reference: the database is
         // recorded on `DBRawIteratorWithThreadMode` as a `PhantomData` lifetime
         // and nothing reads through it. `_db` is what actually keeps the
@@ -338,7 +353,7 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     pub fn cf_with_opts(
         db: Arc<D>,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'static>,
     ) -> Self {
         Self::build_cf(db, cf_handle, readopts)
     }
@@ -346,7 +361,7 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     fn build_cf(
         db: Arc<D>,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: impl Into<IterReadOptions>,
+        readopts: impl Into<IterReadOptions<'static>>,
     ) -> Self {
         // See the safety note in `build`.
         let raw = DBRawIteratorWithThreadMode::new_cf_detached(&*db, cf_handle.inner(), readopts);
@@ -651,8 +666,8 @@ pub struct DBWithThreadModeInner {
 /// The result of one `rocksdb_create_iterators` call: the iterator handles
 /// plus the single `ReadOptions` they were all created from, which each
 /// iterator must keep alive.
-struct CreatedIterators {
-    readopts: Arc<ReadOptions>,
+struct CreatedIterators<'a> {
+    readopts: Arc<ReadOptions<'a>>,
     handles: Vec<*mut ffi::rocksdb_iterator_t>,
 }
 
@@ -3246,7 +3261,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     pub fn iterator_opt<'a: 'b, 'b>(
         &'a self,
         mode: IteratorMode,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBIteratorWithThreadMode<'b, Self> {
         DBIteratorWithThreadMode::new(self, readopts, mode)
     }
@@ -3256,7 +3271,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     pub fn iterator_cf_opt<'a: 'b, 'b>(
         &'a self,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
         mode: IteratorMode,
     ) -> DBIteratorWithThreadMode<'b, Self> {
         DBIteratorWithThreadMode::new_cf(self, cf_handle.inner(), readopts, mode)
@@ -3391,7 +3406,10 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     /// When to use: advanced tuning for heavy workloads. Callers can set
     /// `set_async_io(true)`, `set_readahead_size`, `set_read_tier`, etc. Note:
     /// the prober owns `ReadOptions` to keep internal buffers alive.
-    pub fn prefix_prober_with_opts(&self, readopts: ReadOptions) -> PrefixProber<'_, Self> {
+    pub fn prefix_prober_with_opts<'a>(
+        &'a self,
+        readopts: ReadOptions<'a>,
+    ) -> PrefixProber<'a, Self> {
         PrefixProber {
             raw: DBRawIteratorWithThreadMode::new(self, readopts),
         }
@@ -3413,11 +3431,11 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     /// the provided read options (owned).
     ///
     /// When to use: advanced tuning for heavy workloads on a specific CF.
-    pub fn prefix_prober_cf_with_opts(
-        &self,
+    pub fn prefix_prober_cf_with_opts<'a>(
+        &'a self,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
-    ) -> PrefixProber<'_, Self> {
+        readopts: ReadOptions<'a>,
+    ) -> PrefixProber<'a, Self> {
         PrefixProber {
             raw: DBRawIteratorWithThreadMode::new_cf(self, cf_handle.inner(), readopts),
         }
@@ -3527,7 +3545,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     fn create_iterators_cf(
         &self,
         cf_handles: &mut [*mut ffi::rocksdb_column_family_handle_t],
-    ) -> Result<CreatedIterators, Error> {
+    ) -> Result<CreatedIterators<'static>, Error> {
         let mut iterator_handles = vec![ptr::null_mut(); cf_handles.len()];
         // Every iterator gets a handle on this. RocksDB's `DBIter` stores raw
         // `Slice*` into the options for iterate_lower_bound, iterate_upper_bound
@@ -3583,7 +3601,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     /// Opens a raw iterator over the database, using the given read options
     pub fn raw_iterator_opt<'a: 'b, 'b>(
         &'a self,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBRawIteratorWithThreadMode<'b, Self> {
         DBRawIteratorWithThreadMode::new(self, readopts)
     }
@@ -3592,7 +3610,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     pub fn raw_iterator_cf_opt<'a: 'b, 'b>(
         &'a self,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBRawIteratorWithThreadMode<'b, Self> {
         DBRawIteratorWithThreadMode::new_cf(self, cf_handle.inner(), readopts)
     }

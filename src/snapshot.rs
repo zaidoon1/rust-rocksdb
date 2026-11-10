@@ -40,7 +40,7 @@ pub type Snapshot<'a> = SnapshotWithThreadMode<'a, DB>;
 /// ```
 pub struct SnapshotReadOptions<'snapshot, 'db, D: DBAccess = DB> {
     snapshot: &'snapshot SnapshotWithThreadMode<'db, D>,
-    readopts: ReadOptions,
+    readopts: ReadOptions<'snapshot>,
 }
 
 /// A consistent view of the database at the point of creation.
@@ -135,7 +135,10 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     ///
     /// Any snapshot already configured on `readopts` is replaced with this
     /// snapshot.
-    pub fn read_options_opt(&'_ self, mut readopts: ReadOptions) -> SnapshotReadOptions<'_, 'a, D> {
+    pub fn read_options_opt<'s>(
+        &'s self,
+        mut readopts: ReadOptions<'s>,
+    ) -> SnapshotReadOptions<'s, 'a, D> {
         readopts.set_snapshot(self);
         SnapshotReadOptions {
             snapshot: self,
@@ -167,23 +170,23 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     /// Creates an iterator over the data in this snapshot, using the given read options.
     ///
     /// The iterator borrows the snapshot; see [`Self::iterator`].
-    pub fn iterator_opt(
-        &'_ self,
+    pub fn iterator_opt<'s>(
+        &'s self,
         mode: IteratorMode,
-        mut readopts: ReadOptions,
-    ) -> DBIteratorWithThreadMode<'_, D> {
+        mut readopts: ReadOptions<'s>,
+    ) -> DBIteratorWithThreadMode<'s, D> {
         readopts.set_snapshot(self);
         DBIteratorWithThreadMode::<D>::new(self.db, readopts, mode)
     }
 
     /// Creates an iterator over the data in this snapshot under the given column family, using
     /// the given read options.
-    pub fn iterator_cf_opt(
-        &'_ self,
+    pub fn iterator_cf_opt<'s>(
+        &'s self,
         cf_handle: &impl AsColumnFamilyRef,
-        mut readopts: ReadOptions,
+        mut readopts: ReadOptions<'s>,
         mode: IteratorMode,
-    ) -> DBIteratorWithThreadMode<'_, D> {
+    ) -> DBIteratorWithThreadMode<'s, D> {
         readopts.set_snapshot(self);
         DBIteratorWithThreadMode::new_cf(self.db, cf_handle.inner(), readopts, mode)
     }
@@ -205,21 +208,21 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     }
 
     /// Creates a raw iterator over the data in this snapshot, using the given read options.
-    pub fn raw_iterator_opt(
-        &'_ self,
-        mut readopts: ReadOptions,
-    ) -> DBRawIteratorWithThreadMode<'_, D> {
+    pub fn raw_iterator_opt<'s>(
+        &'s self,
+        mut readopts: ReadOptions<'s>,
+    ) -> DBRawIteratorWithThreadMode<'s, D> {
         readopts.set_snapshot(self);
         DBRawIteratorWithThreadMode::new(self.db, readopts)
     }
 
     /// Creates a raw iterator over the data in this snapshot under the given column family, using
     /// the given read options.
-    pub fn raw_iterator_cf_opt(
-        &'_ self,
+    pub fn raw_iterator_cf_opt<'s>(
+        &'s self,
         cf_handle: &impl AsColumnFamilyRef,
-        mut readopts: ReadOptions,
-    ) -> DBRawIteratorWithThreadMode<'_, D> {
+        mut readopts: ReadOptions<'s>,
+    ) -> DBRawIteratorWithThreadMode<'s, D> {
         readopts.set_snapshot(self);
         DBRawIteratorWithThreadMode::new_cf(self.db, cf_handle.inner(), readopts)
     }
@@ -240,20 +243,20 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     }
 
     /// Returns the bytes associated with a key value and given read options.
-    pub fn get_opt<K: AsRef<[u8]>>(
-        &self,
+    pub fn get_opt<'s, K: AsRef<[u8]>>(
+        &'s self,
         key: K,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'s>,
     ) -> Result<Option<Vec<u8>>, Error> {
         self.read_options_opt(readopts).get(key)
     }
 
     /// Returns the bytes associated with a key value, given column family and read options.
-    pub fn get_cf_opt<K: AsRef<[u8]>>(
-        &self,
+    pub fn get_cf_opt<'s, K: AsRef<[u8]>>(
+        &'s self,
         cf: &impl AsColumnFamilyRef,
         key: K,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'s>,
     ) -> Result<Option<Vec<u8>>, Error> {
         self.read_options_opt(readopts).get_cf(cf, key)
     }
@@ -281,23 +284,23 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
 
     /// Return the value associated with a key using RocksDB's PinnableSlice
     /// so as to avoid unnecessary memory copy.
-    pub fn get_pinned_opt<K: AsRef<[u8]>>(
-        &'_ self,
+    pub fn get_pinned_opt<'s, K: AsRef<[u8]>>(
+        &'s self,
         key: K,
-        readopts: ReadOptions,
-    ) -> Result<Option<DBPinnableSlice<'_>>, Error> {
+        readopts: ReadOptions<'s>,
+    ) -> Result<Option<DBPinnableSlice<'s>>, Error> {
         self.read_options_opt(readopts).get_pinned(key)
     }
 
     /// Return the value associated with a key using RocksDB's PinnableSlice
     /// so as to avoid unnecessary memory copy. Similar to get_pinned_opt but
     /// allows specifying ColumnFamily.
-    pub fn get_pinned_cf_opt<K: AsRef<[u8]>>(
-        &'_ self,
+    pub fn get_pinned_cf_opt<'s, K: AsRef<[u8]>>(
+        &'s self,
         cf: &impl AsColumnFamilyRef,
         key: K,
-        readopts: ReadOptions,
-    ) -> Result<Option<DBPinnableSlice<'_>>, Error> {
+        readopts: ReadOptions<'s>,
+    ) -> Result<Option<DBPinnableSlice<'s>>, Error> {
         self.read_options_opt(readopts).get_pinned_cf(cf, key)
     }
 
@@ -320,10 +323,10 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     }
 
     /// Returns the bytes associated with the given key values and given read options.
-    pub fn multi_get_opt<K, I>(
-        &self,
+    pub fn multi_get_opt<'s, K, I>(
+        &'s self,
         keys: I,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'s>,
     ) -> Vec<Result<Option<Vec<u8>>, Error>>
     where
         K: AsRef<[u8]>,
@@ -333,10 +336,10 @@ impl<'a, D: DBAccess> SnapshotWithThreadMode<'a, D> {
     }
 
     /// Returns the bytes associated with the given key values, given column family and read options.
-    pub fn multi_get_cf_opt<'b, K, I, W>(
-        &self,
+    pub fn multi_get_cf_opt<'s, 'b, K, I, W>(
+        &'s self,
         keys_cf: I,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'s>,
     ) -> Vec<Result<Option<Vec<u8>>, Error>>
     where
         K: AsRef<[u8]>,

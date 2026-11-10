@@ -578,7 +578,7 @@ const TEN_BYTES: &[u8] = b"0123456789";
 /// in the input. Had the flag not reached RocksDB, it would read the keys in
 /// input order and abort `a` instead. Nothing else tells the two apart: with
 /// this RocksDB, unsorted keys wrongly declared sorted are still found.
-fn soft_limit_readopts() -> ReadOptions {
+fn soft_limit_readopts() -> ReadOptions<'static> {
     let mut readopts = ReadOptions::default();
     readopts.set_value_size_soft_limit(15);
     readopts
@@ -827,10 +827,10 @@ fn mid_read_reports_a_read_that_gave_up_waiting() {
 /// Read options carrying `snapshot`, if there is one. Checks first that `db`
 /// holds that snapshot and no other, so the reads without one run with no
 /// snapshot in the DB at all.
-fn read_options_with(
+fn read_options_with<'s>(
     db: &TransactionDB<MultiThreaded>,
-    snapshot: Option<&SnapshotWithThreadMode<'_, TransactionDB<MultiThreaded>>>,
-) -> ReadOptions {
+    snapshot: Option<&'s SnapshotWithThreadMode<'_, TransactionDB<MultiThreaded>>>,
+) -> ReadOptions<'s> {
     assert_eq!(
         db.property_int_value("rocksdb.num-snapshots").unwrap(),
         Some(u64::from(snapshot.is_some())),

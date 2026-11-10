@@ -49,7 +49,7 @@ use libc::{c_char, c_int, c_uchar, c_void, size_t};
 // Using thread_local allows cheap reuse in the common "default options" path
 // without synchronization overhead. Callers who need non-defaults must pass
 // explicit options.
-thread_local! { static DEFAULT_READ_OPTS: ReadOptions = ReadOptions::default(); }
+thread_local! { static DEFAULT_READ_OPTS: ReadOptions<'static> = ReadOptions::default(); }
 thread_local! { static DEFAULT_WRITE_OPTS: WriteOptions = WriteOptions::default(); }
 thread_local! { static DEFAULT_FLUSH_OPTS: FlushOptions = FlushOptions::default(); }
 // `TransactionOptions::default()` is a C++ `new`/`delete` pair, so building one
@@ -1254,7 +1254,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     pub fn iterator_opt<'a: 'b, 'b>(
         &'a self,
         mode: IteratorMode,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBIteratorWithThreadMode<'b, Self> {
         DBIteratorWithThreadMode::new(self, readopts, mode)
     }
@@ -1264,7 +1264,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     pub fn iterator_cf_opt<'a: 'b, 'b>(
         &'a self,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
         mode: IteratorMode,
     ) -> DBIteratorWithThreadMode<'b, Self> {
         DBIteratorWithThreadMode::new_cf(self, cf_handle.inner(), readopts, mode)
@@ -1347,7 +1347,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     /// Opens a raw iterator over the database, using the given read options
     pub fn raw_iterator_opt<'a: 'b, 'b>(
         &'a self,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBRawIteratorWithThreadMode<'b, Self> {
         DBRawIteratorWithThreadMode::new(self, readopts)
     }
@@ -1356,7 +1356,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     pub fn raw_iterator_cf_opt<'a: 'b, 'b>(
         &'a self,
         cf_handle: &impl AsColumnFamilyRef,
-        readopts: ReadOptions,
+        readopts: ReadOptions<'b>,
     ) -> DBRawIteratorWithThreadMode<'b, Self> {
         DBRawIteratorWithThreadMode::new_cf(self, cf_handle.inner(), readopts)
     }

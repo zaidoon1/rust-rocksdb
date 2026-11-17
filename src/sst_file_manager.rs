@@ -36,13 +36,31 @@ impl SstFileManager {
     /// applications to cap disk utilization and throttle deletions.
     /// see [docs](https://github.com/facebook/rocksdb/wiki/SST-File-Manager) for more details.
     pub fn new() -> Self {
-        let env = Env::new().expect("Could not create default Env");
+        Self::with_env(&Env::new().expect("Could not create default Env"))
+    }
+
+    /// Creates a new `SstFileManager` that tracks files through `env`.
+    ///
+    /// Use the same `Env` as the DB it is attached to, or the manager will look
+    /// at a different filesystem than the one the DB writes to. The manager keeps
+    /// its own reference to `env`.
+    ///
+    /// ```
+    /// use rust_rocksdb::{Env, Options, SstFileManager};
+    ///
+    /// let env = Env::new().unwrap();
+    /// let sst_file_manager = SstFileManager::with_env(&env);
+    /// let mut opts = Options::default();
+    /// opts.set_env(&env);
+    /// opts.set_sst_file_manager(&sst_file_manager);
+    /// ```
+    pub fn with_env(env: &Env) -> Self {
         let inner = NonNull::new(unsafe { ffi::rocksdb_sst_file_manager_create(env.0.inner) })
             .expect("Could not create RocksDB sst file manager");
         SstFileManager(Arc::new(SstFileManagerWrapper {
             inner,
             delete_rate_lock: Mutex::new(()),
-            _env: env,
+            _env: env.clone(),
         }))
     }
 
@@ -127,10 +145,20 @@ impl Default for SstFileManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     use super::SstFileManager;
+    use crate::Env;
+
+    #[test]
+    fn the_manager_keeps_its_env_alive() {
+        let env = Env::new().unwrap();
+        let manager = SstFileManager::with_env(&env);
+        assert_eq!(Arc::strong_count(&env.0), 2);
+        drop(manager);
+        assert_eq!(Arc::strong_count(&env.0), 1);
+    }
 
     // Without the lock, threads racing on a fresh manager can each start a
     // background deletion thread; the process aborts, and TSan reports the race.

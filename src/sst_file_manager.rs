@@ -1,11 +1,17 @@
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::env::Env;
 use crate::ffi;
 
 pub(crate) struct SstFileManagerWrapper {
     pub(crate) inner: NonNull<ffi::rocksdb_sst_file_manager_t>,
+    // RocksDB's `DeleteScheduler::SetRateBytesPerSecond` checks and sets its
+    // background thread without a lock, so two concurrent calls with a positive
+    // rate can both start a thread, and replacing the first one while it is
+    // still joinable calls `std::terminate`. Only the C API calls it, so this
+    // lock serializes every caller.
+    delete_rate_lock: Mutex<()>,
     pub(crate) _env: Env,
 }
 
@@ -33,7 +39,11 @@ impl SstFileManager {
         let env = Env::new().expect("Could not create default Env");
         let inner = NonNull::new(unsafe { ffi::rocksdb_sst_file_manager_create(env.0.inner) })
             .expect("Could not create RocksDB sst file manager");
-        SstFileManager(Arc::new(SstFileManagerWrapper { inner, _env: env }))
+        SstFileManager(Arc::new(SstFileManagerWrapper {
+            inner,
+            delete_rate_lock: Mutex::new(()),
+            _env: env,
+        }))
     }
 
     /// Sets the maximum allowed total SST file size in bytes.
@@ -78,6 +88,11 @@ impl SstFileManager {
 
     /// Sets the file deletion rate in bytes per second. Use a negative value to disable limiting.
     pub fn set_delete_rate_bytes_per_second(&self, rate: i64) {
+        let _guard = self
+            .0
+            .delete_rate_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         unsafe {
             ffi::rocksdb_sst_file_manager_set_delete_rate_bytes_per_second(
                 self.0.inner.as_ptr(),
@@ -107,5 +122,32 @@ impl SstFileManager {
 impl Default for SstFileManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use super::SstFileManager;
+
+    // Without the lock, threads racing on a fresh manager can each start a
+    // background deletion thread; the process aborts, and TSan reports the race.
+    #[test]
+    fn concurrent_delete_rate_updates_are_serialized() {
+        for _ in 0..20 {
+            let manager = SstFileManager::new();
+            let barrier = Barrier::new(8);
+            thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        manager.set_delete_rate_bytes_per_second(1 << 20);
+                    });
+                }
+            });
+            assert_eq!(manager.get_delete_rate_bytes_per_second(), 1 << 20);
+        }
     }
 }

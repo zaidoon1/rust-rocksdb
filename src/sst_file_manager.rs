@@ -125,7 +125,12 @@ impl SstFileManager {
     }
 
     /// Sets the maximum trash-to-DB size ratio used for trash space control.
+    ///
+    /// `ratio` must not be negative: a negative or NaN `ratio` is clamped to `0`.
     pub fn set_max_trash_db_ratio(&self, ratio: f64) {
+        // RocksDB asserts `ratio >= 0`, which aborts a debug build of a system
+        // RocksDB.
+        let ratio = ratio.max(0.0);
         unsafe {
             ffi::rocksdb_sst_file_manager_set_max_trash_db_ratio(self.0.inner.as_ptr(), ratio);
         }
@@ -150,6 +155,16 @@ mod tests {
 
     use super::SstFileManager;
     use crate::Env;
+
+    #[test]
+    fn negative_and_nan_trash_ratios_clamp_to_zero() {
+        let manager = SstFileManager::new();
+        manager.set_max_trash_db_ratio(-1.0);
+        assert_eq!(manager.get_max_trash_db_ratio(), 0.0);
+        manager.set_max_trash_db_ratio(0.5);
+        manager.set_max_trash_db_ratio(f64::NAN);
+        assert_eq!(manager.get_max_trash_db_ratio(), 0.0);
+    }
 
     #[test]
     fn the_manager_keeps_its_env_alive() {

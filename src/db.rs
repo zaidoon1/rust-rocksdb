@@ -64,7 +64,7 @@ use rust_librocksdb_sys::{
 };
 
 use libc::{self, c_char, c_int, c_uchar, c_void, size_t};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 // Default options are kept per-thread to avoid re-allocating on every call while
 // also preventing cross-thread sharing. Some RocksDB option wrappers hold
@@ -483,7 +483,12 @@ pub struct DBCommon<T: ThreadMode, D: DBInner> {
     pub(crate) inner: D,
     cfs: T, // Column families are held differently depending on thread mode
     path: PathBuf,
-    _outlive: Vec<OptionsMustOutliveDB>,
+    /// Objects that options handed to RocksDB still point at, such as a comparator
+    /// or a compaction filter. They have to live until the DB is closed, so this
+    /// holds the open-time options' share and gains one entry per created column
+    /// family. Entries are never removed, because RocksDB can keep using a dropped
+    /// family's options until its last reference goes away.
+    outlive: Mutex<Vec<OptionsMustOutliveDB>>,
     /// The TTL this DB was opened with, if it was opened with one.
     ///
     /// Two things need it. `create_cf_with_ttl` reaches a C function that casts the
@@ -1147,7 +1152,7 @@ impl<T: ThreadMode> DBWithThreadMode<T> {
             inner: DBWithThreadModeInner { inner: db },
             path: path.as_ref().to_path_buf(),
             cfs: T::new_cf_map_internal(cf_map),
-            _outlive: outlive,
+            outlive: Mutex::new(outlive),
             opened_with_ttl: match access_type {
                 AccessType::WithTTL { ttl } => Some(*ttl),
                 _ => None,
@@ -1513,7 +1518,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
             inner,
             cfs,
             path,
-            _outlive: outlive,
+            outlive: Mutex::new(outlive),
             opened_with_ttl: None,
         }
     }
@@ -3072,6 +3077,15 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         } else {
             (may_exists, None)
         }
+    }
+
+    /// Keeps what `opts` handed to RocksDB alive until the DB is closed.
+    ///
+    /// Call it once a column family was created from `opts`. That family keeps raw
+    /// pointers into the options' comparator, compaction filter and so on, and the
+    /// caller is free to drop the `Options` right after.
+    fn retain_outlive(&self, opts: &Options) {
+        self.outlive.lock().push(opts.outlive.clone());
     }
 
     fn create_inner_cf_handle(
@@ -5324,6 +5338,7 @@ impl<I: DBInner> DBCommon<SingleThreaded, I> {
     /// Creates column family with given name and options
     pub fn create_cf<N: AsRef<str>>(&mut self, name: N, opts: &Options) -> Result<(), Error> {
         let inner = self.create_inner_cf_handle(name.as_ref(), opts)?;
+        self.retain_outlive(opts);
         self.cfs
             .cfs
             .insert(name.as_ref().to_string(), ColumnFamily { inner });
@@ -5456,6 +5471,7 @@ impl<I: DBInner> DBCommon<MultiThreaded, I> {
         // another caller who observed the handle as missing.
         let mut cfs = self.cfs.cfs.write();
         let inner = self.create_inner_cf_handle(name.as_ref(), opts)?;
+        self.retain_outlive(opts);
         cfs.insert(
             name.as_ref().to_string(),
             Arc::new(UnboundColumnFamily { inner }),

@@ -8,7 +8,7 @@
   `prefix_prober_cf`, `OwnedPrefixProber::new` and `OwnedPrefixProber::new_cf`)
   share one static `ReadOptions` instead of creating and destroying a C++
   `ReadOptions` each. Creating and dropping a prober takes 10% fewer
-  instructions.
+  instructions. ([#329](https://github.com/zaidoon1/rust-rocksdb/pull/329))
 
 ## 0.54.1 (2026-11-18)
 

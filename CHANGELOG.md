@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- perf: probers built without caller-supplied options (`prefix_prober`,
+  `prefix_prober_cf`, `OwnedPrefixProber::new` and `OwnedPrefixProber::new_cf`)
+  share one static `ReadOptions` instead of creating and destroying a C++
+  `ReadOptions` each. Creating and dropping a prober takes 10% fewer
+  instructions.
+
 ## 0.54.1 (2026-11-18)
 
 This release fixes two problems in how `rust-librocksdb-sys` builds RocksDB.

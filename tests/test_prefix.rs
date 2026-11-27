@@ -245,6 +245,40 @@ fn owned_prefix_prober_moves_across_threads() {
     assert!(handle.join().unwrap());
 }
 
+/// Default probers share one static `ReadOptions`, so building them on many
+/// threads at once has all of those threads reading the same options object.
+/// Under ThreadSanitizer this checks those reads for data races.
+#[test]
+fn default_prefix_probers_build_concurrently() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("rocksdb_test_prefix_probers_concurrent")
+        .tempdir()
+        .expect("create tempdir");
+
+    let db = Arc::new(DB::open_default(tempdir.path()).unwrap());
+    db.put(b"a1", b"v1").unwrap();
+
+    let threads = 8;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    assert!(db.prefix_prober().exists(b"a").unwrap());
+                    let mut owned = OwnedPrefixProber::new(Arc::clone(&db));
+                    assert!(!owned.exists(b"b").unwrap());
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
 #[test]
 fn owned_prefix_prober_honours_custom_read_opts() {
     let tempdir = tempfile::Builder::new()

@@ -115,7 +115,10 @@ pub struct TransactionDB<T: ThreadMode = DefaultThreadMode> {
     path: PathBuf,
     // prepared 2pc transactions.
     prepared: Mutex<Vec<*mut rocksdb_transaction_t>>,
-    _outlive: Vec<OptionsMustOutliveDB>,
+    /// Objects that options handed to RocksDB still point at. Holds the open-time
+    /// options' share and gains one entry per created column family, and is only
+    /// dropped after the DB is closed. See the field of the same name on `DBCommon`.
+    outlive: parking_lot::Mutex<Vec<OptionsMustOutliveDB>>,
 }
 
 /// Creates a wrapper around the default column family handle of `db`, or
@@ -380,7 +383,7 @@ impl<T: ThreadMode> TransactionDB<T> {
             cfs: T::new_cf_map_internal(cf_map),
             path: path.as_ref().to_path_buf(),
             prepared: Mutex::new(prepared),
-            _outlive: outlive,
+            outlive: parking_lot::Mutex::new(outlive),
         })
     }
 
@@ -420,6 +423,12 @@ impl<T: ThreadMode> TransactionDB<T> {
             ));
             Ok(db)
         }
+    }
+
+    /// Keeps what `opts` handed to RocksDB alive until the DB is closed. Call it
+    /// once a column family was created from `opts`.
+    fn retain_outlive(&self, opts: &Options) {
+        self.outlive.lock().push(opts.outlive.clone());
     }
 
     fn create_inner_cf_handle(
@@ -1386,6 +1395,7 @@ impl TransactionDB<SingleThreaded> {
     /// Creates column family with given name and options.
     pub fn create_cf<N: AsRef<str>>(&mut self, name: N, opts: &Options) -> Result<(), Error> {
         let inner = self.create_inner_cf_handle(name.as_ref(), opts)?;
+        self.retain_outlive(opts);
         self.cfs
             .cfs
             .insert(name.as_ref().to_string(), ColumnFamily { inner });
@@ -1425,6 +1435,7 @@ impl TransactionDB<MultiThreaded> {
         // another caller who observed the handle as missing.
         let mut cfs = self.cfs.cfs.write();
         let inner = self.create_inner_cf_handle(name.as_ref(), opts)?;
+        self.retain_outlive(opts);
         cfs.insert(
             name.as_ref().to_string(),
             Arc::new(UnboundColumnFamily { inner }),

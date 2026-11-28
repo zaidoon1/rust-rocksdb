@@ -302,6 +302,23 @@ fn multi_cf_iterator_creation(c: &mut Criterion) {
     group.finish();
 }
 
+fn prefix_probers(c: &mut Criterion) {
+    let fixture = Fixture::new();
+    let mut group = c.benchmark_group("prefix_prober");
+
+    group.bench_function("create_drop", |b| {
+        b.iter(|| black_box(fixture.db.prefix_prober()))
+    });
+    // Sorts before every key, so the probe answers "absent".
+    group.bench_function("create_probe_absent_drop", |b| {
+        b.iter(|| {
+            let mut prober = fixture.db.prefix_prober();
+            black_box(prober.exists(black_box(b"absent")).unwrap())
+        })
+    });
+    group.finish();
+}
+
 fn scans(c: &mut Criterion) {
     let fixture = Fixture::new();
     let mut group = c.benchmark_group("full_scan");
@@ -390,6 +407,7 @@ criterion_group!(
     perf_context,
     property_reads,
     multi_cf_iterator_creation,
+    prefix_probers,
     scans,
     write_batch_assembly
 );

@@ -24,10 +24,11 @@ use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::column_family::ColumnFamilyTtl;
+use crate::db_iterator::IterReadOptions;
 use crate::ffi_util::CSlice;
 use crate::{
     ColumnFamily, ColumnFamilyDescriptor, CompactOptions, DBIteratorWithThreadMode,
@@ -187,11 +188,21 @@ impl GetIntoBufferResult {
     }
 }
 
-/// Read options tuned for prefix probes.
-fn prefix_probe_read_opts() -> ReadOptions {
-    let mut opts = ReadOptions::default();
-    opts.set_prefix_same_as_start(true);
-    opts
+/// Read options tuned for prefix probes, shared by every prober built without
+/// caller-supplied options.
+///
+/// Callers that build a prober per request would otherwise allocate a C++
+/// `ReadOptions` for each one. A single object is enough because nothing
+/// mutates or drops it once it is built: any number of threads can create
+/// iterators from it at once, and any pointer an iterator keeps into it stays
+/// valid.
+fn prefix_probe_read_opts() -> &'static ReadOptions {
+    static PREFIX_PROBE_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
+        let mut opts = ReadOptions::default();
+        opts.set_prefix_same_as_start(true);
+        opts
+    });
+    &PREFIX_PROBE_READ_OPTS
 }
 
 /// A reusable prefix probe that avoids per-call iterator creation/destruction.
@@ -281,7 +292,7 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     /// Creates an owned prober over the default column family, using read
     /// options tuned for prefix probes.
     pub fn new(db: Arc<D>) -> Self {
-        Self::with_opts(db, prefix_probe_read_opts())
+        Self::build(db, prefix_probe_read_opts())
     }
 
     /// Creates an owned prober over the default column family with the given
@@ -290,6 +301,10 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     /// The prober owns `readopts` so that any buffers it points at, such as
     /// iterate bounds, stay alive for as long as the iterator.
     pub fn with_opts(db: Arc<D>, readopts: ReadOptions) -> Self {
+        Self::build(db, readopts)
+    }
+
+    fn build(db: Arc<D>, readopts: impl Into<IterReadOptions>) -> Self {
         // A `'static` iterator stores no dangling reference: the database is
         // recorded on `DBRawIteratorWithThreadMode` as a `PhantomData` lifetime
         // and nothing reads through it. `_db` is what actually keeps the
@@ -305,7 +320,7 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
     /// Creates an owned prober over one column family, using read options tuned
     /// for prefix probes.
     pub fn new_cf(db: Arc<D>, cf_handle: &impl AsColumnFamilyRef) -> Self {
-        Self::cf_with_opts(db, cf_handle, prefix_probe_read_opts())
+        Self::build_cf(db, cf_handle, prefix_probe_read_opts())
     }
 
     /// Creates an owned prober over one column family with the given read
@@ -321,7 +336,15 @@ impl<D: DBAccess + 'static> OwnedPrefixProber<D> {
         cf_handle: &impl AsColumnFamilyRef,
         readopts: ReadOptions,
     ) -> Self {
-        // See the safety note in `with_opts`.
+        Self::build_cf(db, cf_handle, readopts)
+    }
+
+    fn build_cf(
+        db: Arc<D>,
+        cf_handle: &impl AsColumnFamilyRef,
+        readopts: impl Into<IterReadOptions>,
+    ) -> Self {
+        // See the safety note in `build`.
         let raw = DBRawIteratorWithThreadMode::new_cf_detached(&*db, cf_handle.inner(), readopts);
         Self {
             prober: PrefixProber { raw },
@@ -6134,7 +6157,58 @@ pub(crate) fn convert_values(
 
 #[cfg(test)]
 mod tests {
-    use crate::{ColumnFamilyDescriptor, DB, Options};
+    use std::sync::Arc;
+
+    use crate::{ColumnFamilyDescriptor, DB, Options, OwnedPrefixProber, ffi};
+
+    /// Probers built without caller-supplied options borrow one options object
+    /// instead of allocating a C++ `ReadOptions` each. All of them are kept
+    /// alive together, so an allocator reusing a freed address cannot make
+    /// separate options look shared.
+    #[test]
+    fn prefix_probers_share_one_readopts() {
+        let dir = tempfile::Builder::new()
+            .prefix("rocksdb-prefix-probers-readopts")
+            .tempdir()
+            .unwrap();
+
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let db = Arc::new(
+            DB::open_cf_descriptors(
+                &opts,
+                dir.path(),
+                [ColumnFamilyDescriptor::new("cf", Options::default())],
+            )
+            .unwrap(),
+        );
+        let cf = db.cf_handle("cf").unwrap();
+
+        let prober = db.prefix_prober();
+        let prober_cf = db.prefix_prober_cf(&cf);
+        let owned = OwnedPrefixProber::new(Arc::clone(&db));
+        let owned_cf = OwnedPrefixProber::new_cf(Arc::clone(&db), &cf);
+        let readopts = [
+            prober.raw.readopts_ptr(),
+            prober_cf.raw.readopts_ptr(),
+            owned.prober.raw.readopts_ptr(),
+            owned_cf.prober.raw.readopts_ptr(),
+        ];
+
+        for ptr in readopts {
+            assert_eq!(
+                ptr, readopts[0],
+                "every prober must share one options object"
+            );
+            let prefix_same_as_start =
+                unsafe { ffi::rocksdb_readoptions_get_prefix_same_as_start(ptr) };
+            assert_ne!(
+                prefix_same_as_start, 0,
+                "probe options must keep prefix_same_as_start"
+            );
+        }
+    }
 
     /// One `rocksdb_create_iterators` call applies a single `ReadOptions` to
     /// every iterator it builds, and RocksDB's `DBIter` keeps raw `Slice*`

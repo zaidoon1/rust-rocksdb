@@ -28,19 +28,28 @@ pub type DBRawIterator<'a> = DBRawIteratorWithThreadMode<'a, DB>;
 /// Keeps an iterator's [`ReadOptions`] alive for as long as the iterator is.
 ///
 /// `rocksdb_create_iterators` builds N iterators from one options object, so
-/// that case needs a shared owner. Every other constructor makes one iterator
-/// from one options object and keeps it outright, which costs nothing.
+/// that case needs a shared owner. Prefix probers built without caller-supplied
+/// options borrow one static object that is never mutated or dropped, so they
+/// need no owner at all. Every other constructor makes one iterator from one
+/// options object and keeps it outright.
 pub(crate) enum IterReadOptions {
     Owned(ReadOptions),
     Shared(Arc<ReadOptions>),
+    Static(&'static ReadOptions),
 }
 
 impl IterReadOptions {
     #[inline]
     pub(crate) fn as_ptr(&self) -> *mut ffi::rocksdb_readoptions_t {
+        self.read_options().inner
+    }
+
+    #[inline]
+    fn read_options(&self) -> &ReadOptions {
         match self {
-            Self::Owned(readopts) => readopts.inner,
-            Self::Shared(readopts) => readopts.inner,
+            Self::Owned(readopts) => readopts,
+            Self::Shared(readopts) => readopts,
+            Self::Static(readopts) => readopts,
         }
     }
 }
@@ -54,6 +63,12 @@ impl From<ReadOptions> for IterReadOptions {
 impl From<Arc<ReadOptions>> for IterReadOptions {
     fn from(readopts: Arc<ReadOptions>) -> Self {
         Self::Shared(readopts)
+    }
+}
+
+impl From<&'static ReadOptions> for IterReadOptions {
+    fn from(readopts: &'static ReadOptions) -> Self {
+        Self::Static(readopts)
     }
 }
 
@@ -131,17 +146,19 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     /// Unlike [`new_cf`](Self::new_cf), the `db` borrow is not tied to `'a`.
     /// That is what lets [`OwnedPrefixProber::with_opts`](crate::OwnedPrefixProber::with_opts)
     /// build a `'static` iterator, so tying it would break that caller.
-    pub(crate) fn new(db: &D, readopts: ReadOptions) -> Self {
-        let inner = unsafe { db.create_iterator(&readopts) };
+    pub(crate) fn new(db: &D, readopts: impl Into<IterReadOptions>) -> Self {
+        let readopts = readopts.into();
+        let inner = unsafe { db.create_iterator(readopts.read_options()) };
         Self::from_inner(inner, readopts)
     }
 
     pub(crate) fn new_cf(
         db: &'a D,
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
-        readopts: ReadOptions,
+        readopts: impl Into<IterReadOptions>,
     ) -> Self {
-        let inner = unsafe { db.create_iterator_cf(cf_handle, &readopts) };
+        let readopts = readopts.into();
+        let inner = unsafe { db.create_iterator_cf(cf_handle, readopts.read_options()) };
         Self::from_inner(inner, readopts)
     }
 
@@ -155,9 +172,10 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     pub(crate) fn new_cf_detached(
         db: &D,
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
-        readopts: ReadOptions,
+        readopts: impl Into<IterReadOptions>,
     ) -> Self {
-        let inner = unsafe { db.create_iterator_cf(cf_handle, &readopts) };
+        let readopts = readopts.into();
+        let inner = unsafe { db.create_iterator_cf(cf_handle, readopts.read_options()) };
         Self::from_inner(inner, readopts)
     }
 

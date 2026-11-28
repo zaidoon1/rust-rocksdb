@@ -689,14 +689,32 @@ jobs:
         if: matrix.build == 'Linux'
         run: |
           set -euo pipefail
-          mapfile -t archives < <(find target/debug/build -path '*/rust-librocksdb-sys-*/out/*' \
-            \( -name librocksdb.a -o -name libsnappy.a \))
-          for lib in librocksdb.a libsnappy.a; do
-            if ! printf '%s\n' "${archives[@]}" | grep -q "/$lib\$"; then
-              echo "::error::$lib not found under target/debug/build"
-              exit 1
-            fi
-          done
+          # Ask Cargo where the build script wrote the archives rather than
+          # globbing for them. Cargo 1.100 moved build script output from
+          # `build/<pkg>-<hash>/out` to `build/<pkg>/<hash>/out`
+          # (rust-lang/cargo#17354) and documents the layout as unstable, so a
+          # glob stops matching whenever it changes. These are the units the
+          # test step just built, so nothing recompiles here.
+          pkg=$(cargo metadata --format-version 1 --no-deps \
+            | jq -r '.packages[] | select(.name == "rust-librocksdb-sys") | .id')
+          out_dirs=$(cargo test --workspace --no-run --message-format=json \
+            | jq -r --arg pkg "$pkg" \
+                'select(.reason == "build-script-executed" and .package_id == $pkg) | .out_dir')
+          if [ -z "$out_dirs" ]; then
+            echo "::error::cargo reported no build script output for rust-librocksdb-sys; check the package name and that its build script still runs"
+            exit 1
+          fi
+
+          archives=()
+          while IFS= read -r dir; do
+            for lib in librocksdb.a libsnappy.a; do
+              if [ ! -f "$dir/$lib" ]; then
+                echo "::error::$lib not found in $dir"
+                exit 1
+              fi
+              archives+=("$dir/$lib")
+            done
+          done <<< "$out_dirs"
 
           fail=0
           for a in "${archives[@]}"; do

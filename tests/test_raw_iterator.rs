@@ -269,3 +269,35 @@ fn test_iterator_timestamp_without_user_defined_timestamp() {
     assert!(iter.valid());
     assert_eq!(iter.timestamp(), Some([].as_slice()));
 }
+
+#[test]
+fn test_raw_iterator_prepare_value() {
+    let path = DBPath::new("_rust_rocksdb_raw_iterator_prepare_value");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.set_enable_blob_files(true);
+        opts.set_min_blob_size(0);
+        let db = DB::open(&opts, &path).unwrap();
+        db.put(b"k1", b"blob_value_1").unwrap();
+        db.put(b"k2", b"blob_value_2").unwrap();
+        db.flush().unwrap();
+
+        let mut ro = ReadOptions::default();
+        ro.set_allow_unprepared_value(true);
+        let mut it = db.raw_iterator_opt(ro);
+        it.seek_to_first();
+        it.prepare_value().unwrap();
+        assert_eq!(it.item(), Some((&b"k1"[..], &b"blob_value_1"[..])));
+        // Already prepared: no-op.
+        it.prepare_value().unwrap();
+        it.next();
+        it.prepare_value().unwrap();
+        assert_eq!(it.value(), Some(&b"blob_value_2"[..]));
+        it.next();
+        assert!(!it.valid());
+        // Not valid: no-op.
+        it.prepare_value().unwrap();
+        it.status().unwrap();
+    }
+}

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New APIs
+
+- feat: add `DBRawIterator::prepare_value`, which loads a value that
+  `ReadOptions::set_allow_unprepared_value` deferred (for example a value in a
+  blob file).
+
 ### Performance
 
 - perf: probers built without caller-supplied options (`prefix_prober`,

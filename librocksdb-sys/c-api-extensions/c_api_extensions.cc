@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
@@ -31,6 +32,7 @@ using ROCKSDB_NAMESPACE::DB;
 using ROCKSDB_NAMESPACE::EventListener;
 using ROCKSDB_NAMESPACE::ExternalFileIngestionInfo;
 using ROCKSDB_NAMESPACE::FlushJobInfo;
+using ROCKSDB_NAMESPACE::Iterator;
 using ROCKSDB_NAMESPACE::Options;
 using ROCKSDB_NAMESPACE::PinnableSlice;
 using ROCKSDB_NAMESPACE::ReadOptions;
@@ -921,4 +923,20 @@ extern "C" unsigned char rust_rocksdb_snapshot_try_get_sequence_number(
   }
   *seqno = rep->GetSequenceNumber();
   return 1;
+}
+
+// -----------------------------------------------------------------------------
+// Iterator::PrepareValue
+//
+// `rocksdb_iterator_t` is `struct { Iterator* rep; }` (db/c.cc), so a pointer
+// to the opaque handle is also a pointer to its `rep` field. See the layout
+// note above.
+// -----------------------------------------------------------------------------
+
+extern "C" unsigned char rust_rocksdb_iter_prepare_value(
+    rocksdb_iterator_t* iter) {
+  return (*reinterpret_cast<Iterator**>(iter))
+                 ->PrepareValue()
+             ? 1
+             : 0;
 }

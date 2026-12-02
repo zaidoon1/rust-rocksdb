@@ -235,6 +235,35 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
         Ok(())
     }
 
+    /// Loads the current value when it was deferred by
+    /// [`ReadOptions::set_allow_unprepared_value`].
+    ///
+    /// With that option set, the iterator may skip reading the value (for
+    /// example from a blob file) while positioning, so call this before
+    /// [`value`] or [`item`]. It is a no-op if the value is already prepared,
+    /// and does nothing if the iterator is not [`valid`].
+    ///
+    /// On failure the iterator becomes invalid and the underlying error is
+    /// returned.
+    ///
+    /// [`ReadOptions::set_allow_unprepared_value`]: crate::ReadOptions::set_allow_unprepared_value
+    /// [`value`]: Self::value
+    /// [`item`]: Self::item
+    /// [`valid`]: Self::valid
+    pub fn prepare_value(&mut self) -> Result<(), Error> {
+        if !self.valid() {
+            return self.status();
+        }
+
+        // SAFETY: the iterator handle is live and currently valid.
+        let ready = unsafe { ffi::rust_rocksdb_iter_prepare_value(self.inner.as_ptr()) != 0 };
+        if ready {
+            return Ok(());
+        }
+        self.status()?;
+        Err(Error::new("failed to prepare iterator value".to_owned()))
+    }
+
     /// Refreshes the iterator to represent the latest state of the DB.
     /// The iterator is invalidated after this call and must be re-sought
     /// before use.

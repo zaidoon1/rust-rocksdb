@@ -1,0 +1,100 @@
+name: Valgrind
+
+# Valgrind takes 25 minutes on its own and is the one tool here that overlaps
+# with a per-PR job, since AddressSanitizer already covers leaks and heap
+# corruption. What it uniquely catches is reads of uninitialised memory, so it
+# runs nightly and on master. Put the `run-sanitizers` label on a pull request
+# to get it there too.
+#
+# It has a workflow of its own because it is the only job that reacts to
+# labels. While it shared one with UBSan and TSan, every `labeled` event
+# cancelled their in-progress run and replaced it with one that skipped them.
+# Dependabot opens each pull request with two labels, and branch protection
+# counts a skipped check as passing, so its pull requests could merge with
+# neither sanitizer having run.
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "0 3 * * *" # 3 AM UTC
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  # Any label other than `run-sanitizers` gets a group to itself, so adding it
+  # cannot cancel a Valgrind run that is already going.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'run-sanitizers' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  valgrind:
+    name: Valgrind memcheck
+    # Nightly and on master, plus any pull request carrying the label. Adding
+    # some other label to a pull request that already has it must not start a
+    # second run alongside the first.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'run-sanitizers') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-sanitizers'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Identify the runner image
+        id: image
+        uses: ./.github/actions/runner-image
+
+      - name: Install rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-key: "v1-rust-valgrind-${{ steps.image.outputs.id }}"
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: Build test binaries
+        run: |
+          set -euo pipefail
+          cargo test --all --lib --bins --tests --features valgrind --no-run \
+            --message-format=json > cargo-test.json
+          grep -o '"executable":"[^"]*"' cargo-test.json \
+            | cut -d'"' -f4 | sort -u > test-binaries.txt
+          count=$(wc -l < test-binaries.txt)
+          echo "found $count test binaries"
+          # Without this the loop below would find nothing and report success.
+          test "$count" -gt 0
+
+      # Memcheck is the only thing here that reports reads of uninitialised
+      # memory. MemorySanitizer would too, but it needs an instrumented libc++
+      # underneath RocksDB, which is not a reasonable amount of work for this
+      # crate. Leak checking is off because LeakSanitizer already covers it in
+      # the main workflow and is much faster at it.
+      - name: Run test binaries under memcheck
+        run: |
+          set -uo pipefail
+          failed=0
+          while read -r bin; do
+            echo "::group::$(basename "$bin")"
+            if ! valgrind --suppressions=.github/valgrind.supp \
+                          --error-exitcode=99 --leak-check=no \
+                          --errors-for-leak-kinds=none \
+                          "$bin" --test-threads=1; then
+              failed=1
+              echo "::error::valgrind reported errors in $(basename "$bin")"
+            fi
+            echo "::endgroup::"
+          done < test-binaries.txt
+          exit "$failed"

@@ -11,6 +11,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Wait a week after a release before proposing it, instead of Dependabot's
+    # default 3 days, so a compromised or broken publish has time to be yanked
+    # before it reaches a PR. Cooldown applies only to version updates. Security
+    # updates still open as soon as an advisory lands.
+    cooldown:
+      default-days: 7
     groups:
       # Everything feeding the native build: the compression -sys crates plus
       # the build-dependencies. One PR means one RocksDB rebuild across the CI
@@ -31,6 +37,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Same reasoning as the cargo cooldown above.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns:

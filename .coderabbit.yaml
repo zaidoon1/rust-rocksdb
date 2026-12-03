@@ -199,7 +199,6 @@ reviews:
       enabled: true
     github-checks:
       enabled: true
-      timeout_ms: 900000
     # Prose nitpicking on a 65 KB hand-written changelog is pure noise.
     languagetool:
       enabled: false

@@ -241,7 +241,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     /// With that option set, the iterator may skip reading the value (for
     /// example from a blob file) while positioning, so call this before
     /// [`value`] or [`item`]. It is a no-op if the value is already prepared,
-    /// and does nothing if the iterator is not [`valid`].
+    /// and returns [`status`] if the iterator is not [`valid`].
     ///
     /// On failure the iterator becomes invalid and the underlying error is
     /// returned.
@@ -249,6 +249,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
     /// [`ReadOptions::set_allow_unprepared_value`]: crate::ReadOptions::set_allow_unprepared_value
     /// [`value`]: Self::value
     /// [`item`]: Self::item
+    /// [`status`]: Self::status
     /// [`valid`]: Self::valid
     pub fn prepare_value(&mut self) -> Result<(), Error> {
         if !self.valid() {

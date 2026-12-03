@@ -15,7 +15,7 @@
 mod util;
 
 use crate::util::{assert_item, assert_no_item};
-use rust_rocksdb::{DB, Options, ReadOptions};
+use rust_rocksdb::{DB, ErrorKind, Options, ReadOptions};
 use util::{DBPath, U64Comparator, U64Timestamp};
 
 #[test]
@@ -300,4 +300,37 @@ fn test_raw_iterator_prepare_value() {
         it.prepare_value().unwrap();
         it.status().unwrap();
     }
+}
+
+#[test]
+fn test_raw_iterator_prepare_value_error() {
+    let path = DBPath::new("_rust_rocksdb_raw_iterator_prepare_value_error");
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.set_enable_blob_files(true);
+    opts.set_min_blob_size(0);
+    let db = DB::open(&opts, &path).unwrap();
+    db.put(b"k1", b"blob_value_1").unwrap();
+    db.flush().unwrap();
+
+    // Nothing has opened the blob file yet, so deleting it makes the read fail.
+    for entry in std::fs::read_dir(&path).unwrap() {
+        let file = entry.unwrap().path();
+        if file.extension().is_some_and(|ext| ext == "blob") {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    let mut ro = ReadOptions::default();
+    ro.set_allow_unprepared_value(true);
+    let mut it = db.raw_iterator_opt(ro);
+    it.seek_to_first();
+    // The seek didn't read the blob.
+    assert_eq!(it.key(), Some(&b"k1"[..]));
+
+    let err = it.prepare_value().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::IOError, "{err}");
+    assert!(!it.valid());
+    // Once invalid, it keeps returning the error.
+    assert_eq!(it.prepare_value().unwrap_err().kind(), ErrorKind::IOError);
 }

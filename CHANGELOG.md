@@ -6,7 +6,7 @@
 
 - feat: add `DBRawIterator::prepare_value`, which loads a value that
   `ReadOptions::set_allow_unprepared_value` deferred (for example a value in a
-  blob file).
+  blob file). (Kirollos Morkos) ([#334](https://github.com/zaidoon1/rust-rocksdb/pull/334))
 
 ### Performance
 

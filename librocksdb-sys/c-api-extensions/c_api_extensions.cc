@@ -335,10 +335,11 @@ extern "C" void rust_rocksdb_options_add_eventlistener(
 // rocksdb's internal code reads from another, so the value never makes it
 // across. `tests/test_db_maintenance.rs`, `tests/test_event_listener.rs`,
 // `tests/test_multiget_pinned.rs`, `tests/test_batched_pinned_multiget.rs`
-// and, for the `rocksdb_snapshot_t` cast below,
 // `transaction_snapshot_sequence_number_without_set_snapshot` in
-// `tests/test_transaction_db.rs` each exercise one of these casts, so a
-// layout regression is detectable.
+// `tests/test_transaction_db.rs` for the `rocksdb_snapshot_t` cast, and
+// `test_raw_iterator_prepare_value` in `tests/test_raw_iterator.rs` for the
+// `rocksdb_iterator_t` each exercise one of these casts, so a layout
+// regression is detectable.
 
 // -----------------------------------------------------------------------------
 // Options::open_files_async

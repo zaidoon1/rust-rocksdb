@@ -68,8 +68,6 @@ fn ingestion_rejects_only_files_older_than_periodic_compaction_seconds() {
     let old = dir.path().join("old.sst");
     write_sst(&old, b"old", b"v-old");
     std::thread::sleep(OLDER_THAN_MAX_AGE);
-    let fresh = dir.path().join("fresh.sst");
-    write_sst(&fresh, b"fresh", b"v-fresh");
 
     let path = DBPath::new("_rust_rocksdb_reject_too_old_ingest");
     let db = DB::open(&options_with_max_age(), &path).unwrap();
@@ -81,7 +79,12 @@ fn ingestion_rejects_only_files_older_than_periodic_compaction_seconds() {
     assert!(err.to_string().contains("reject_too_old_file"), "{err}");
     assert_eq!(db.get(b"old").unwrap(), None, "nothing should be ingested");
 
-    // A file younger than the limit goes in with the option on.
+    // A file younger than the limit goes in with the option on. It is written
+    // just before its ingestion: whole-second ages mean anything slow between
+    // the two, such as opening the DB on a loaded runner, could age it past
+    // the one-second limit.
+    let fresh = dir.path().join("fresh.sst");
+    write_sst(&fresh, b"fresh", b"v-fresh");
     db.ingest_external_file_opts(&rejecting_ingestion(), vec![&fresh])
         .unwrap();
     assert_eq!(db.get(b"fresh").unwrap(), Some(b"v-fresh".to_vec()));

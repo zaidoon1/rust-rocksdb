@@ -22,7 +22,6 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -675,50 +674,6 @@ static void RustCMultiGet(rocksdb_transactiondb_t* txn_db,
 #endif
 }
 #else
-// Under WritePrepared and WriteUnprepared, `TransactionDB::MultiGet` reads
-// each key at its own latest sequence number unless `options.snapshot` is set
-// (`WritePreparedTxnDB::MultiGet` in write_prepared_txn_db_sync_and_async.h).
-// One call can then see a write for one key and miss it for the next, and a
-// key can fail with TryAgain. `DBImpl::MultiGet` reads every key at one
-// sequence number. This gives the TransactionDB read the same guarantee by
-// holding one snapshot for the call when the caller set none.
-//
-// A snapshot is not free there: `WritePreparedTxnDB::GetSnapshot` allocates
-// one and adds it to the DB's snapshot list, falling back to the DB mutex when
-// the lock-free insert fails. In the rare case where commits have evicted
-// entries past the latest published sequence, it also calls `AdvanceSeqByOne`,
-// which prepares and commits an empty transaction, and after 100 tries it
-// throws. So callers ask for one only when it changes what the read can see.
-class RustImplicitSnapshot {
- public:
-  RustImplicitSnapshot(DB* db, const ReadOptions& options, bool wanted)
-      : db_(db), options_(&options) {
-    if (!wanted || options.snapshot != nullptr) {
-      return;
-    }
-    // Copy first: nothing is held yet if the copy throws.
-    copy_.emplace(options);
-    snapshot_ = db->GetSnapshot();
-    copy_->snapshot = snapshot_;
-    options_ = &*copy_;
-  }
-  RustImplicitSnapshot(const RustImplicitSnapshot&) = delete;
-  RustImplicitSnapshot& operator=(const RustImplicitSnapshot&) = delete;
-  ~RustImplicitSnapshot() {
-    if (snapshot_ != nullptr) {
-      db_->ReleaseSnapshot(snapshot_);
-    }
-  }
-
-  const ReadOptions& options() const { return *options_; }
-
- private:
-  DB* db_;
-  const ReadOptions* options_;
-  std::optional<ReadOptions> copy_;
-  const Snapshot* snapshot_ = nullptr;
-};
-
 // `n` default-constructed `T`s: on the stack for up to 32, RocksDB's own
 // MultiGet batch (`MultiGetContext::MAX_BATCH_SIZE`), and on the heap past
 // that. Saves the two allocations a pair of vectors costs every call.
@@ -774,26 +729,19 @@ class RustInlineArray {
   alignas(T) unsigned char inline_[kInline * sizeof(T)];
 };
 
-// Runs one `DB::MultiGet` and passes its values and statuses to `take`. Values
-// pinned during the call stay valid after the snapshot is released: a pin
-// holds the memtable or block it points into, not the snapshot.
+// Runs one `DB::MultiGet` and passes its values and statuses to `take`.
 template <typename Take>
 static void RustMultiGet(DB* db, rocksdb_column_family_handle_t* column_family,
-                         const rocksdb_readoptions_t* options,
-                         bool snapshot_if_unset, size_t num_keys,
+                         const rocksdb_readoptions_t* options, size_t num_keys,
                          const rocksdb_slice_t* keys,
                          unsigned char sorted_input, Take take) {
   ColumnFamilyHandle* column_family_rep =
       column_family == nullptr ? db->DefaultColumnFamily()
                                : RustRocksDbColumnFamilyRep(column_family);
-  // One key is read at one sequence number already, so it needs no snapshot
-  // to be read at one point in time.
-  const RustImplicitSnapshot read(
-      db, *reinterpret_cast<const ReadOptions*>(options),
-      snapshot_if_unset && num_keys > 1);
   RustInlineArray<PinnableSlice> values(num_keys);
   RustInlineArray<Status> statuses(num_keys);
-  db->MultiGet(read.options(), column_family_rep, num_keys,
+  db->MultiGet(*reinterpret_cast<const ReadOptions*>(options),
+               column_family_rep, num_keys,
                reinterpret_cast<const Slice*>(keys), values.data(),
                statuses.data(), sorted_input != 0);
   take(values, statuses);
@@ -844,15 +792,6 @@ static void RustFillPinnedResults(rust_rocksdb_pinned_result_t* results,
 }
 #endif
 
-extern "C" unsigned char
-rust_rocksdb_batched_multi_get_snapshot_if_unset_supported() {
-#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
-  return 0;
-#else
-  return 1;
-#endif
-}
-
 // Shared by both builds' batch entry points: an empty batch never reaches
 // RocksDB.
 template <typename Fill>
@@ -886,8 +825,8 @@ rust_rocksdb_batched_multi_get_pinned(
                                                multi_get);
                   });
 #else
-    RustMultiGet(RustRocksDbRep(db), column_family, options,
-                 /*snapshot_if_unset=*/false, num_keys, keys, sorted_input,
+    RustMultiGet(RustRocksDbRep(db), column_family, options, num_keys, keys,
+                 sorted_input,
                  [&](auto& values, const auto& statuses) {
                    RustFillPinnableBatch(batch.get(), values, statuses);
                  });
@@ -899,11 +838,9 @@ extern "C" rust_rocksdb_pinnable_batch_t*
 rust_rocksdb_transactiondb_batched_multi_get_pinned(
     rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
-    const rocksdb_slice_t* keys, unsigned char sorted_input,
-    unsigned char snapshot_if_unset, char** errptr) {
+    const rocksdb_slice_t* keys, unsigned char sorted_input, char** errptr) {
   return RustPinnableBatch(num_keys, errptr, [&](auto& batch) {
 #ifdef RUST_ROCKSDB_SYSTEM_BACKEND
-    (void)snapshot_if_unset;
     RustCMultiGet(txn_db, options, column_family, num_keys, keys, sorted_input,
                   [&](auto multi_get) {
                     RustFillPinnableBatchFromC(batch.get(), num_keys,
@@ -913,7 +850,7 @@ rust_rocksdb_transactiondb_batched_multi_get_pinned(
     // `MultiGet` is virtual, so this reaches the policy's own override,
     // including WritePrepared's visibility rules.
     RustMultiGet(RustRocksDbTransactionDbRep(txn_db), column_family, options,
-                 snapshot_if_unset != 0, num_keys, keys, sorted_input,
+                 num_keys, keys, sorted_input,
                  [&](auto& values, const auto& statuses) {
                    RustFillPinnableBatch(batch.get(), values, statuses);
                  });
@@ -1047,8 +984,8 @@ extern "C" unsigned char rust_rocksdb_batched_multi_get_pinned_values(
                                                    multi_get);
                   });
 #else
-    RustMultiGet(RustRocksDbRep(db), column_family, options,
-                 /*snapshot_if_unset=*/false, num_keys, keys, sorted_input,
+    RustMultiGet(RustRocksDbRep(db), column_family, options, num_keys, keys,
+                 sorted_input,
                  [&](auto& values, const auto& statuses) {
                    RustFillPinnedResults(results, values, statuses);
                  });
@@ -1060,11 +997,9 @@ extern "C" unsigned char rust_rocksdb_transactiondb_batched_multi_get_pinned_val
     rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys, unsigned char sorted_input,
-    unsigned char snapshot_if_unset, rust_rocksdb_pinned_result_t* results,
-    char** errptr) {
+    rust_rocksdb_pinned_result_t* results, char** errptr) {
   return RustPinnedResults(num_keys, results, errptr, [&] {
 #ifdef RUST_ROCKSDB_SYSTEM_BACKEND
-    (void)snapshot_if_unset;
     RustCMultiGet(txn_db, options, column_family, num_keys, keys, sorted_input,
                   [&](auto multi_get) {
                     RustPinnedResultsFromCMultiGet(num_keys, results,
@@ -1072,7 +1007,7 @@ extern "C" unsigned char rust_rocksdb_transactiondb_batched_multi_get_pinned_val
                   });
 #else
     RustMultiGet(RustRocksDbTransactionDbRep(txn_db), column_family, options,
-                 snapshot_if_unset != 0, num_keys, keys, sorted_input,
+                 num_keys, keys, sorted_input,
                  [&](auto& values, const auto& statuses) {
                    RustFillPinnedResults(results, values, statuses);
                  });

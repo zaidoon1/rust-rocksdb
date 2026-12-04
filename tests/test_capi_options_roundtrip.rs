@@ -11,6 +11,8 @@ use rust_rocksdb::{
 };
 
 #[test]
+// Still covers the UDI setters RocksDB 11.14 deprecated in favor of `index_mode`.
+#[allow(deprecated)]
 fn roundtrip_block_based_options() {
     let mut o = BlockBasedOptions::default();
     o.set_data_block_hash_table_util_ratio(0.5);
@@ -157,6 +159,18 @@ fn roundtrip_compact_options() {
         o.get_blob_garbage_collection_policy(),
         7,
         "CompactOptions::blob_garbage_collection_policy"
+    );
+    let mut o = CompactOptions::default();
+    o.set_skip_missing_blob_files(true);
+    assert!(
+        o.get_skip_missing_blob_files(),
+        "CompactOptions::skip_missing_blob_files"
+    );
+    let mut o = CompactOptions::default();
+    o.set_skip_missing_blob_files(false);
+    assert!(
+        !o.get_skip_missing_blob_files(),
+        "CompactOptions::skip_missing_blob_files"
     );
 }
 

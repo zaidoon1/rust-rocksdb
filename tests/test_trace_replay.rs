@@ -327,6 +327,72 @@ fn test_trace_filter_excludes_writes() {
     }
 }
 
+/// Traces one put and one get, and returns the write and get records.
+fn trace_one_put_and_get(
+    db_path: &DBPath,
+    trace_file: &Path,
+    opts: &TraceOptions,
+) -> (Vec<u8>, Vec<u8>) {
+    let db = DB::open(&db_options(), db_path).unwrap();
+    db.start_trace(opts, trace_file).unwrap();
+    db.put(b"k1", b"v1").unwrap();
+    db.get(b"k1").unwrap();
+    db.end_trace().unwrap();
+
+    let records = read_all_records(trace_file);
+    let only = |want: u8| {
+        let mut matching = records.iter().filter(|r| record_type(r) == want);
+        let record = matching.next().expect("the record is in the trace").clone();
+        assert!(matching.next().is_none(), "one record of type {want}");
+        record
+    };
+    (only(TRACE_WRITE), only(TRACE_GET))
+}
+
+/// With `include_read_write_options`, the write and get records also carry the
+/// options of their calls, so they grow, and the trace still replays.
+#[test]
+fn test_include_read_write_options_records_call_options() {
+    let traces = trace_dir();
+
+    let plain_file = traces.path().join("plain.trace");
+    let plain_path = DBPath::new("_rust_rocksdb_trace_rw_options_plain");
+    let plain = TraceOptions::default();
+    assert!(!plain.get_include_read_write_options());
+    let (plain_write, plain_get) = trace_one_put_and_get(&plain_path, &plain_file, &plain);
+
+    let with_options_file = traces.path().join("with_options.trace");
+    let with_options_path = DBPath::new("_rust_rocksdb_trace_rw_options_on");
+    let mut with_options = TraceOptions::default();
+    with_options.set_include_read_write_options(true);
+    assert!(with_options.get_include_read_write_options());
+    let (write, get) = trace_one_put_and_get(&with_options_path, &with_options_file, &with_options);
+
+    assert!(
+        write.len() > plain_write.len(),
+        "the write record should carry WriteOptions: {} vs {} bytes",
+        write.len(),
+        plain_write.len()
+    );
+    assert!(
+        get.len() > plain_get.len(),
+        "the get record should carry ReadOptions: {} vs {} bytes",
+        get.len(),
+        plain_get.len()
+    );
+
+    let target_path = DBPath::new("_rust_rocksdb_trace_rw_options_target");
+    let target = DB::open(&db_options(), &target_path).unwrap();
+    let mut replayer = target
+        .new_default_replayer(None::<&ColumnFamily>, &with_options_file)
+        .unwrap();
+    replayer.prepare().unwrap();
+    let mut replay_opts = ReplayOptions::default();
+    replay_opts.set_fast_forward(1000.0);
+    replayer.replay(&replay_opts).unwrap();
+    assert_eq!(target.get(b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
+}
+
 /// `end_trace` without a running trace is an error.
 #[test]
 fn test_end_trace_without_start_fails() {
@@ -595,6 +661,12 @@ fn test_trace_options_round_trip() {
 
     opts.set_preserve_write_order(true);
     assert!(opts.get_preserve_write_order());
+
+    assert!(!opts.get_include_read_write_options());
+    opts.set_include_read_write_options(true);
+    assert!(opts.get_include_read_write_options());
+    opts.set_include_read_write_options(false);
+    assert!(!opts.get_include_read_write_options());
 }
 
 /// The block cache trace option bags round trip too.

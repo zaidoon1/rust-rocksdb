@@ -22,8 +22,8 @@ use std::{
 
 use rust_rocksdb::{
     BlockBasedOptions, BlockBasedPinningTier, Cache, DB, DBCompactionPri, DBCompressionType,
-    DataBlockIndexType, Env, IndexBlockSearchType, LruCacheOptions, Options, ReadOptions,
-    checkpoint::Checkpoint,
+    DBWithThreadMode, DataBlockIndexType, Env, IndexBlockSearchType, LruCacheOptions,
+    MultiThreaded, Options, ReadOptions, checkpoint::Checkpoint,
 };
 use util::DBPath;
 
@@ -47,6 +47,47 @@ fn test_load_latest() {
     assert!(cfs.iter().any(|cf| cf.name() == "cf0"));
     assert!(cfs.iter().any(|cf| cf.name() == "cf1"));
 }
+/// `track_options_file_number_in_manifest` is saved in OPTIONS files, and
+/// `use_separate_remote_compaction_pool` is not (`kDontSerialize` in
+/// db_options.cc), so only the first survives `load_latest`.
+#[test]
+fn test_load_latest_keeps_only_the_persisted_new_db_options() {
+    let n = DBPath::new("_rust_rocksdb_test_load_latest_new_db_options");
+    {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.set_track_options_file_number_in_manifest(true);
+        opts.set_use_separate_remote_compaction_pool(true);
+        assert!(opts.get_track_options_file_number_in_manifest());
+        assert!(opts.get_use_separate_remote_compaction_pool());
+        let db = DBWithThreadMode::<MultiThreaded>::open(&opts, &n).unwrap();
+        // A column family change writes a new OPTIONS file and, with tracking on,
+        // commits its number in the same MANIFEST record.
+        db.create_cf("cf", &Options::default()).unwrap();
+    }
+    let (loaded, cfs) = Options::load_latest(
+        &n,
+        Env::new().unwrap(),
+        false,
+        Cache::new_lru_cache(1024 * 8),
+    )
+    .unwrap();
+    assert!(cfs.iter().any(|cf| cf.name() == "cf"));
+    assert!(loaded.get_track_options_file_number_in_manifest());
+    assert!(!loaded.get_use_separate_remote_compaction_pool());
+
+    // Both default to off.
+    let defaults = Options::default();
+    assert!(!defaults.get_track_options_file_number_in_manifest());
+    assert!(!defaults.get_use_separate_remote_compaction_pool());
+
+    // The tracked DB reopens.
+    let mut opts = Options::default();
+    opts.set_track_options_file_number_in_manifest(true);
+    let db = DB::open_cf(&opts, &n, ["cf"]).unwrap();
+    assert!(db.cf_handle("cf").is_some());
+}
+
 #[test]
 fn test_add_compact_on_deletion_collector_factory_min_file_size() {
     let n =

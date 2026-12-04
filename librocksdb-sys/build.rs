@@ -1820,29 +1820,27 @@ mod coroutines {
         let gflags = resolve_dep(&install_root, "gflags");
         let libevent = resolve_dep(&install_root, "libevent");
         let libsodium = resolve_dep(&install_root, "libsodium");
+        let libunwind = resolve_dep(&install_root, "libunwind");
 
-        // folly itself
-        println!(
-            "cargo::rustc-link-search=native={}",
-            folly.join("lib").display()
-        );
+        // folly itself. Each library below is found under `lib` or `lib64`,
+        // whichever holds it: CMake's GNUInstallDirs picks `lib64` on some
+        // distributions.
+        let folly_libdir = libdir_containing(&folly, "folly");
+        println!("cargo::rustc-link-search=native={}", folly_libdir.display());
         println!("cargo::rustc-link-lib=static=folly");
 
         // Boost components — list matches folly.mk's PLATFORM_LDFLAGS.
         // If FOLLY_COMMIT_HASH is bumped and a component vanishes, the
         // link will fail with "cannot find -lboost_<x>"; trim this list
-        // then.
-        println!(
-            "cargo::rustc-link-search=native={}",
-            boost.join("lib").display()
-        );
+        // then. folly.mk also finds them under `lib*` rather than `lib`,
+        // because the boost build can install to `lib64`.
+        let boost_libdir = libdir_containing(&boost, "boost_context");
+        println!("cargo::rustc-link-search=native={}", boost_libdir.display());
         for c in [
             "context",
             "filesystem",
             "atomic",
             "program_options",
-            "regex",
-            "system",
             "thread",
         ] {
             println!("cargo::rustc-link-lib=static=boost_{c}");
@@ -1851,17 +1849,29 @@ mod coroutines {
         // fast_float is header-only, so it contributes an include path in
         // `apply_compile_config` and nothing here.
 
+        // folly.mk finds libevent under `lib*` too.
+        let libevent_libdir = libdir_containing(&libevent, "event");
         println!(
             "cargo::rustc-link-search=native={}",
-            libevent.join("lib").display()
+            libevent_libdir.display()
         );
         println!("cargo::rustc-link-lib=static=event");
 
+        let libsodium_libdir = libdir_containing(&libsodium, "sodium");
         println!(
             "cargo::rustc-link-search=native={}",
-            libsodium.join("lib").display()
+            libsodium_libdir.display()
         );
         println!("cargo::rustc-link-lib=static=sodium");
+
+        // folly.mk links libunwind since RocksDB 11.14. getdeps builds it
+        // from source into the install tree like the other dependencies.
+        let libunwind_libdir = libdir_containing(&libunwind, "unwind");
+        println!(
+            "cargo::rustc-link-search=native={}",
+            libunwind_libdir.display()
+        );
+        println!("cargo::rustc-link-lib=static=unwind");
 
         // glog and gflags build as shared libs only. We export their dirs
         // as `cargo::metadata=folly_glog_libdir` etc. so downstream binary

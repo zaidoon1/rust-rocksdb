@@ -11,6 +11,16 @@
   function, so nothing in this crate breaks. Release notes:
   [11.13.0 and 11.14.0](https://github.com/meta/rocksdb/blob/v11.14.0/HISTORY.md).
   ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
+- build(librocksdb-sys): the `coroutines` feature follows RocksDB's new folly
+  pin. It links libunwind, no longer links `boost_regex` or `boost_system`,
+  and finds the boost libraries under `lib64` as well as `lib`.
+  `scripts/build_folly.sh` rewrites the new pin's libaio download URL. Rerun
+  `scripts/build_folly.sh` after upgrading, since the folly commit changed.
+  It now removes an install built from another folly commit first. Before,
+  the rerun left each changed dependency's old `installed/<name>-<hash>`
+  directory beside the new one, and `build.rs` panicked on the pair. libevent
+  and libsodium are found under `lib64` as well as `lib`, as folly.mk finds
+  libevent.
 - fix: 11.14 inserts a `READ` thread pool before `USER` in `Env::Priority`.
   `EnvPriority::User` is now 4 to match, so `CompactionServiceJobInfo::priority`
   keeps decoding `USER` correctly and returns `None` for `READ`, which has no

@@ -121,26 +121,32 @@ impl CompactionServiceJobStatus {
 
 /// Which background thread pool a compaction was scheduled in.
 ///
-/// `Env::Priority` from `env.h`. The header also has a `TOTAL` member, which
-/// counts the pools rather than naming one, so it is not a variant here and
-/// reads back as `None`.
+/// `Env::Priority` from `env.h`. The header also has `READ`, the pool for work
+/// done on behalf of foreground reads (new in RocksDB 11.14), and `TOTAL`,
+/// which counts the pools rather than naming one. Neither is a variant here,
+/// and both read back as `None`.
+///
+/// The discriminants are the raw values. They are written out because `READ`
+/// sits between `HIGH` and `USER`, so `User` is 4, not 3.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum EnvPriority {
     /// The pool that runs bottommost compactions.
-    Bottom,
+    Bottom = 0,
     /// The pool that runs ordinary compactions.
-    Low,
+    Low = 1,
     /// The pool that runs flushes.
-    High,
-    /// The pool that runs work submitted directly by the application.
-    User,
+    High = 2,
+    /// Not a thread pool. RocksDB uses it to attribute work done on user
+    /// threads in its internal statistics.
+    User = 4,
 }
 
 impl EnvPriority {
     /// Reads a raw `Env::Priority`, or `None` for a value this crate does not
     /// name. The discriminant is the raw value — `env.h`,
-    /// `enum Priority { BOTTOM, LOW, HIGH, USER, TOTAL }` — so the enum is the
-    /// only place the mapping is written down and TOTAL reads back as `None`.
+    /// `enum Priority { BOTTOM, LOW, HIGH, READ, USER, TOTAL }` — so the enum
+    /// is the only place the mapping is written down, and READ and TOTAL read
+    /// back as `None`.
     fn try_from_raw(raw: c_int) -> Option<Self> {
         [
             EnvPriority::Bottom,
@@ -180,6 +186,18 @@ mod tests {
             compaction_reason_from_raw(DBCompactionReason::KNumOfReasons as c_int),
             None
         );
+    }
+
+    // Raw values from RocksDB 11.14's env.h:
+    // `enum Priority { BOTTOM, LOW, HIGH, READ, USER, TOTAL }`.
+    #[test]
+    fn env_priority_decodes_raw_values_around_the_read_pool() {
+        assert_eq!(EnvPriority::try_from_raw(0), Some(EnvPriority::Bottom));
+        assert_eq!(EnvPriority::try_from_raw(1), Some(EnvPriority::Low));
+        assert_eq!(EnvPriority::try_from_raw(2), Some(EnvPriority::High));
+        assert_eq!(EnvPriority::try_from_raw(3), None, "READ");
+        assert_eq!(EnvPriority::try_from_raw(4), Some(EnvPriority::User));
+        assert_eq!(EnvPriority::try_from_raw(5), None, "TOTAL");
     }
 }
 

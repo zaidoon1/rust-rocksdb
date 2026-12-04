@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+### RocksDB 11.14
+
+- feat(librocksdb-sys): upgrade the bundled RocksDB submodule to 11.14.0,
+  which also covers 11.13.0 through 11.13.2. Adds the
+  `RemoteCompactInputBlobFileCount` and `RemoteCompactBlobResultDeclinedCount`
+  tickers to the generated enum. Upstream removed and changed no C API
+  function, so nothing in this crate breaks. Release notes:
+  [11.13.0 and 11.14.0](https://github.com/meta/rocksdb/blob/v11.14.0/HISTORY.md).
+  ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
+- fix: 11.14 inserts a `READ` thread pool before `USER` in `Env::Priority`.
+  `EnvPriority::User` is now 4 to match, so `CompactionServiceJobInfo::priority`
+  keeps decoding `USER` correctly and returns `None` for `READ`, which has no
+  variant. Without this, it would have returned `None` for `USER` and reported
+  `READ` as `User`. Code that casts `EnvPriority::User` to an integer sees 4
+  instead of 3. The `User` docs no longer call it a thread pool, since
+  upstream says it isn't one.
+
+These upstream changes are visible through this crate's API:
+
+- behavior: with `set_max_bgerror_resume_count` at 0 or below, which turns
+  auto-resume off, a retryable or file-scoped IO error during a flush or
+  compaction is now a hard background error. Writes stop until `resume` is
+  called. Compaction errors used to be retried silently, and flush errors
+  with a healthy WAL let writes continue.
+- behavior: `create_cf` now runs the table factory option validation that
+  opening a DB runs, and returns `InvalidArgument` instead of creating a
+  column family that the next open would reject.
+- behavior: with `ReadOptions::set_async_io`, asynchronous reads are now
+  charged to the rate limiter from `Options::set_ratelimiter` at
+  `ReadOptions::set_rate_limiter_priority`, like synchronous reads. On files
+  opened with `set_use_direct_reads`, `multi_get` now reads each data block
+  with its own asynchronous read instead of one merged synchronous read.
+- behavior: files added by `ingest_external_file` keep the creation and
+  oldest ancestor times recorded in the file, capped at the current time,
+  instead of taking the time they were ingested. Ingesting old data can
+  therefore make it due for periodic compaction or TTL soon afterwards.
+  Files written by `SstFileWriter` now record a creation time.
+- fix: with `set_recycle_log_file_num` above 0, an obsolete WAL could be
+  reused while its old writer was still open. Closing that writer truncated
+  the reused file, so writes past that point, including acknowledged sync
+  writes, were lost on the next reopen.
+- fix: two data-loss bugs with `set_min_tombstones_for_range_conversion`. An
+  iterator could turn the deletions around keys added by
+  `ingest_external_file` into a range tombstone that deleted those keys, and
+  an iterator with `ReadTier::Memtable` could insert a range tombstone that
+  deleted live keys stored only in SST files.
+- fix: `multi_get` could report existing keys as missing when they are
+  outside the prefix extractor's domain, with `set_partition_filters(true)`,
+  `set_whole_key_filtering(false)` and `set_decouple_partitioned_filters(false)`,
+  or with files written that way by older versions. `get` was not affected.
+- fix: with `set_format_version(8)` and RocksDB's built-in reverse bytewise
+  comparator, which this crate only reaches through an OPTIONS file loaded by
+  `Options::load_latest` or `get_options_from_string`, reads and iteration
+  could miss keys and compactions could fail with `Corruption`. Files that
+  11.10 through 11.13 wrote are now read correctly. Upstream reports that
+  other comparators, which includes every comparator created through this
+  crate, were not affected.
+- fix: `try_catch_up_with_primary` could install a column family with no
+  files and still return `Ok` when the primary switched to a new MANIFEST
+  during the catch-up.
+- perf: on a primary, `snapshot` and dropping a snapshot no longer take the
+  DB mutex in the common case. The snapshot list is split into 16 shards, so
+  threads creating and releasing snapshots no longer serialize on one lock or
+  wait behind flushes and compactions.
+- perf: perf context counter updates cost about 60% less at
+  `PerfStatsLevel::EnableCount`.
+- deprecated upstream: `BlockBasedOptions::set_use_udi_as_primary_index` and
+  `set_fail_if_no_udi_on_open` are superseded by a new `index_mode` option
+  that this crate does not wrap yet. Both still work.
+
 ### Performance
 
 - perf: probers built without caller-supplied options (`prefix_prober`,

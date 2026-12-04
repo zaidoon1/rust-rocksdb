@@ -787,7 +787,7 @@ impl BlockBasedOptions {
 
     /// Format version, reserved for backward compatibility.
     ///
-    /// See full [list](https://github.com/facebook/rocksdb/blob/v11.12/include/rocksdb/table.h#L726-L760)
+    /// See full [list](https://github.com/meta/rocksdb/blob/v11.14.0/include/rocksdb/table.h#L778-L811)
     /// of the supported versions.
     ///
     /// Default: 7, which needs RocksDB 10.4.0 or newer to read. Lower it if

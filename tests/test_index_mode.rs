@@ -21,7 +21,7 @@ mod util;
 use std::sync::{Arc, Mutex};
 
 use rust_rocksdb::{
-    BlockBasedIndexMode, BlockBasedOptions, DB, Options, ReadIndex, ReadOptions,
+    BlockBasedIndexMode, BlockBasedOptions, DB, FlushOptions, Options, ReadIndex, ReadOptions,
     event_listener::{EventListener, FlushJobInfo},
 };
 use util::DBPath;
@@ -189,7 +189,10 @@ fn open_flushed(path: &DBPath, mode: BlockBasedIndexMode) -> (DB, IndexProps) {
     for i in 0..KEYS {
         db.put(key(i), value(i)).unwrap();
     }
-    db.flush().unwrap();
+    // `flush` alone may return before `on_flush_completed` has run.
+    let mut flush = FlushOptions::default();
+    flush.set_listener_wait(true);
+    db.flush_opt(&flush).unwrap();
     (db, props)
 }
 

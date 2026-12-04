@@ -6,6 +6,14 @@
 // either an option setter/getter pair or a thin wrapper over an upstream C++
 // callback surface that has not reached rocksdb/c.h yet.
 
+// The entry points catch what RocksDB throws and report it as an error,
+// and the guards that free C API objects rely on destructors running while an
+// exception unwinds. Without an /EH option MSVC still compiles try and catch,
+// but runs none of those destructors (warning C4530).
+#if defined(_MSC_VER) && !defined(_CPPUNWIND)
+#error "c_api_extensions.cc needs C++ exception unwinding: compile it with /EHs"
+#endif
+
 #include "c_api_extensions.h"
 
 #include <cassert>

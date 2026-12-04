@@ -457,7 +457,7 @@ script also supports explicit library and header directories:
 | `ROCKSDB_STATIC`           | Static-link the system rocksdb (default is dynamic). Any non-empty value enables it (legacy semantics).      |
 | `ROCKSDB_INCLUDE_DIR=<p>`  | Headers for `bindgen`. Mandatory with `ROCKSDB_LIB_DIR`; with `ROCKSDB_USE_PKG_CONFIG` it is *merged in front* of pkg-config's discovered paths (does not replace them). |
 | `ROCKSDB_COMPILE=1`        | Force the bundled vendored build even if the above are set. Accepts `1` or `true` (case-insensitive).        |
-| `ROCKSDB_CXX_STD=c++23`    | Override the C++ standard used to compile RocksDB (default `c++20`). Only used for vendored builds.          |
+| `ROCKSDB_CXX_STD=c++23`    | Override the C++ standard (default `c++20`) used to compile the bundled RocksDB, or the C API shim that a system RocksDB is linked with. |
 | `ROCKSDB_NATIVE_DEBUG=1`    | Preserve Cargo's native development optimization and debug settings for vendored builds.                    |
 | `CXXSTDLIB=stdc++`         | Override the C++ stdlib linked (e.g. `c++` for libc++, `stdc++` for libstdc++).                              |
 

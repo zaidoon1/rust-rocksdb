@@ -308,6 +308,16 @@ fn import_column_family_options_roundtrip() {
         assert!(o.get_move_files(), "ImportColumnFamilyOptions::move_files");
         o.set_move_files(false);
         assert!(!o.get_move_files(), "ImportColumnFamilyOptions::move_files");
+        o.set_reject_too_old_file(true);
+        assert!(
+            o.get_reject_too_old_file(),
+            "ImportColumnFamilyOptions::reject_too_old_file"
+        );
+        o.set_reject_too_old_file(false);
+        assert!(
+            !o.get_reject_too_old_file(),
+            "ImportColumnFamilyOptions::reject_too_old_file"
+        );
     }
 }
 
@@ -325,6 +335,16 @@ fn ingest_external_file_options_roundtrip() {
         assert!(
             !o.get_fail_if_not_bottommost_level(),
             "IngestExternalFileOptions::fail_if_not_bottommost_level"
+        );
+        o.set_reject_too_old_file(true);
+        assert!(
+            o.get_reject_too_old_file(),
+            "IngestExternalFileOptions::reject_too_old_file"
+        );
+        o.set_reject_too_old_file(false);
+        assert!(
+            !o.get_reject_too_old_file(),
+            "IngestExternalFileOptions::reject_too_old_file"
         );
     }
 }

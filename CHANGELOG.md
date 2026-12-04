@@ -11,6 +11,35 @@
   function, so nothing in this crate breaks. Release notes:
   [11.13.0 and 11.14.0](https://github.com/meta/rocksdb/blob/v11.14.0/HISTORY.md).
   ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
+- feat: wrap the C API that 11.13 and 11.14 added. Each setter has a
+  matching getter.
+  - `BlockBasedOptions::set_index_mode`, with the new `BlockBasedIndexMode`
+    enum, chooses which indexes an SST is written with and which one reads
+    use. `ReadOptions::set_read_index`, with the new `ReadIndex` enum,
+    overrides that per read. `TableProperties::standard_index_is_stub` is
+    true for files written in `BlockBasedIndexMode::CustomOnly`. Upstream
+    marks all three experimental. Both enums derive `Hash`.
+  - `IngestExternalFileOptions::set_reject_too_old_file` and
+    `ImportColumnFamilyOptions::set_reject_too_old_file` refuse files whose
+    data is already older than `periodic_compaction_seconds`, or `ttl` under
+    FIFO compaction.
+  - `CompactOptions::set_skip_missing_blob_files` turns a `compact_range_opt`
+    into an offline repair that deletes values whose blob file is gone.
+    `compact_range_opt` cannot report the repair's errors.
+  - `Options::set_use_separate_remote_compaction_pool` runs remote
+    compactions on one process-wide pool. `CompactionJobInfo` and
+    `SubcompactionJobInfo` gain `separate_remote_compaction_pool_selected`,
+    which says whether a job was scheduled on it.
+  - `Options::set_track_options_file_number_in_manifest` (experimental)
+    commits each OPTIONS file's number to the MANIFEST.
+  - `TraceOptions::set_include_read_write_options` records each traced
+    call's read or write options, and replay uses them.
+- deprecated: `BlockBasedOptions::set_use_udi_as_primary_index`,
+  `set_fail_if_no_udi_on_open` and their getters, as upstream deprecated
+  them. Use `set_index_mode` with `BlockBasedIndexMode::CustomDefault` or
+  `BlockBasedIndexMode::StandardRequired`. Once `set_index_mode` is called,
+  its mode wins over both, whichever order the calls come in. They still
+  work.
 - build(librocksdb-sys): the `coroutines` feature follows RocksDB's new folly
   pin. It links libunwind, no longer links `boost_regex` or `boost_system`,
   and finds the boost libraries under `lib64` as well as `lib`.
@@ -78,9 +107,6 @@ These upstream changes are visible through this crate's API:
   wait behind flushes and compactions.
 - perf: perf context counter updates cost about 60% less at
   `PerfStatsLevel::EnableCount`.
-- deprecated upstream: `BlockBasedOptions::set_use_udi_as_primary_index` and
-  `set_fail_if_no_udi_on_open` are superseded by a new `index_mode` option
-  that this crate does not wrap yet. Both still work.
 
 ### Performance
 

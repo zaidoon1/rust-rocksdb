@@ -186,6 +186,35 @@ impl TraceOptions {
     pub fn get_preserve_write_order(&self) -> bool {
         unsafe { ffi::rocksdb_trace_options_get_preserve_write_order(self.inner) != 0 }
     }
+
+    /// When true, each query record also stores the options of its call, and
+    /// a [`Replayer`] replays the query with them instead of defaults.
+    ///
+    /// Recorded for writes: `sync`, `disable_wal`, `no_slowdown` and
+    /// `rate_limiter_priority`. Recorded for gets, multi-gets and iterator
+    /// seeks: `verify_checksums`, `fill_cache`, `ignore_range_deletions`,
+    /// `async_io`, `optimize_multiget_for_io`, `tailing`, `total_order_seek`,
+    /// `auto_prefix_mode`, `prefix_same_as_start`, `pin_data`,
+    /// `adaptive_readahead`, `background_purge_on_iterator_cleanup`,
+    /// `auto_readahead_size`, `allow_unprepared_value`, `read_tier`,
+    /// `rate_limiter_priority`, `readahead_size`, `max_skippable_internal_keys`
+    /// and `value_size_soft_limit`. Snapshots, timestamps, deadlines, callbacks
+    /// and other pointers are never recorded.
+    ///
+    /// Default: false, because RocksDB versions before 11.14 do not know these
+    /// fields. Their release builds ignore them; their debug builds assert.
+    pub fn set_include_read_write_options(&mut self, v: bool) {
+        unsafe {
+            ffi::rocksdb_trace_options_set_include_read_write_options(self.inner, c_uchar::from(v));
+        }
+    }
+
+    /// Returns the current `include_read_write_options` setting.
+    ///
+    /// See [`Self::set_include_read_write_options`] for what this controls.
+    pub fn get_include_read_write_options(&self) -> bool {
+        unsafe { ffi::rocksdb_trace_options_get_include_read_write_options(self.inner) != 0 }
+    }
 }
 
 /// Controls how much of the block cache access stream a block cache trace

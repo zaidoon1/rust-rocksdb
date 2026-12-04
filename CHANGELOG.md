@@ -166,6 +166,12 @@ These upstream changes are visible through this crate's API:
   `ReadOptions` each. Creating and dropping a prober takes 10% fewer
   instructions. ([#329](https://github.com/zaidoon1/rust-rocksdb/pull/329))
 
+### New APIs
+
+- feat: add `DBRawIterator::prepare_value`, which loads a value that
+  `ReadOptions::set_allow_unprepared_value` deferred (for example a value in a
+  blob file). (Kirollos Morkos) ([#334](https://github.com/zaidoon1/rust-rocksdb/pull/334))
+
 ## 0.54.1 (2026-11-18)
 
 This release fixes two problems in how `rust-librocksdb-sys` builds RocksDB.

@@ -8910,14 +8910,19 @@ impl ReadOptions {
     /// When set, the iterator may defer loading and/or preparing the value when moving to a
     /// different entry (i.e. during SeekToFirst/SeekToLast/Seek/ SeekForPrev/Next/Prev
     /// operations). This can be used to save on I/O and/or CPU when the values associated
-    /// with certain keys may not be used by the application. See also
-    /// IteratorBase::PrepareValue().
+    /// with certain keys may not be used by the application. See also [`DBRawIterator::prepare_value`].
     ///
     /// Note: this option currently only applies to 1) large values stored in blob files using
     /// BlobDB and 2) multi-column-family iterators (CoalescingIterator and
     /// AttributeGroupIterator). Otherwise, it has no effect.
     ///
+    /// [`DBIterator`] never prepares values, so with this option set it returns values
+    /// stored in blob files as empty slices, with no error. Use a raw iterator instead.
+    ///
     /// Default: false
+    ///
+    /// [`DBRawIterator::prepare_value`]: crate::DBRawIterator::prepare_value
+    /// [`DBIterator`]: crate::DBIterator
     pub fn set_allow_unprepared_value(&mut self, val: bool) {
         unsafe {
             ffi::rocksdb_readoptions_set_allow_unprepared_value(self.inner, c_uchar::from(val));

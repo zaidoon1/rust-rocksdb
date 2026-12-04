@@ -277,6 +277,21 @@ extern ROCKSDB_LIBRARY_API unsigned char
 rust_rocksdb_snapshot_try_get_sequence_number(const rocksdb_snapshot_t*,
                                              uint64_t* seqno);
 
+/* -------------------------------------------------------------------------
+ * Iterator::PrepareValue
+ *
+ * Upstream PR: https://github.com/meta/rocksdb/pull/15872
+ *
+ * With `rocksdb_readoptions_set_allow_unprepared_value(opts, 1)`, an iterator
+ * may defer loading the value (e.g. from a blob file) until it is requested.
+ * Call this on a valid iterator before reading its value. Returns 1 if the
+ * value is ready (a no-op when already prepared), or 0 on failure, in which
+ * case the iterator becomes invalid and the cause is available through
+ * `rocksdb_iter_get_error`.
+ * ------------------------------------------------------------------------- */
+extern ROCKSDB_LIBRARY_API unsigned char rust_rocksdb_iter_prepare_value(
+    rocksdb_iterator_t*);
+
 #ifdef __cplusplus
 }
 #endif

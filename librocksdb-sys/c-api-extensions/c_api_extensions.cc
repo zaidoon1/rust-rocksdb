@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
@@ -44,6 +45,7 @@ using ROCKSDB_NAMESPACE::DB;
 using ROCKSDB_NAMESPACE::EventListener;
 using ROCKSDB_NAMESPACE::ExternalFileIngestionInfo;
 using ROCKSDB_NAMESPACE::FlushJobInfo;
+using ROCKSDB_NAMESPACE::Iterator;
 using ROCKSDB_NAMESPACE::Options;
 using ROCKSDB_NAMESPACE::PinnableSlice;
 using ROCKSDB_NAMESPACE::ReadOptions;
@@ -350,11 +352,12 @@ extern "C" void rust_rocksdb_options_add_eventlistener(
 // rocksdb's internal code reads from another, so the value never makes it
 // across. `tests/test_db_maintenance.rs`, `tests/test_event_listener.rs`,
 // `tests/test_multiget_pinned.rs`, `tests/test_batched_pinned_multiget.rs`
-// (which also covers the `rocksdb_transactiondb_t` cast) and, for the
-// `rocksdb_snapshot_t` cast below,
+// (which also covers the `rocksdb_transactiondb_t` cast),
 // `transaction_snapshot_sequence_number_without_set_snapshot` in
-// `tests/test_transaction_db.rs` each exercise one of these casts, so a
-// layout regression is detectable.
+// `tests/test_transaction_db.rs` for the `rocksdb_snapshot_t` cast, and
+// `test_raw_iterator_prepare_value` in `tests/test_raw_iterator.rs` for the
+// `rocksdb_iterator_t` cast each exercise one of these casts, so a layout
+// regression is detectable.
 
 // -----------------------------------------------------------------------------
 // Options::open_files_async
@@ -1340,4 +1343,20 @@ extern "C" unsigned char rust_rocksdb_snapshot_try_get_sequence_number(
   }
   *seqno = rep->GetSequenceNumber();
   return 1;
+}
+
+// -----------------------------------------------------------------------------
+// Iterator::PrepareValue
+//
+// `rocksdb_iterator_t` is `struct { Iterator* rep; }` (db/c.cc), so a pointer
+// to the opaque handle is also a pointer to its `rep` field. See the layout
+// note above.
+// -----------------------------------------------------------------------------
+
+extern "C" unsigned char rust_rocksdb_iter_prepare_value(
+    rocksdb_iterator_t* iter) {
+  return (*reinterpret_cast<Iterator**>(iter))
+                 ->PrepareValue()
+             ? 1
+             : 0;
 }

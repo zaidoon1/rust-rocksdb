@@ -34,7 +34,7 @@ use rust_rocksdb::event_listener::{
 };
 use rust_rocksdb::perf::PerfStatsLevel;
 use rust_rocksdb::statistics::StatsLevel;
-use rust_rocksdb::{EnvPriority, FileType};
+use rust_rocksdb::{BlockBasedIndexMode, EnvPriority, FileType, ReadIndex};
 
 /// One entry of a C++ enum, with its computed value.
 #[derive(Debug, PartialEq, Eq)]
@@ -243,12 +243,64 @@ fn env_priority_matches_the_cpp_header() {
     let cpp = parse_cpp_enum(&header, "enum Priority");
 
     // TOTAL counts the pools rather than naming one, so a pool inserted
-    // anywhere shifts it, exactly like the count sentinels above.
+    // anywhere shifts it, exactly like the count sentinels above. READ has no
+    // variant and must decode to `None`, so its position is pinned too: right
+    // after HIGH and right before USER, with nothing else in between.
     assert_value(&cpp, "BOTTOM", EnvPriority::Bottom as i64);
     assert_value(&cpp, "LOW", EnvPriority::Low as i64);
     assert_value(&cpp, "HIGH", EnvPriority::High as i64);
+    assert_value(&cpp, "READ", EnvPriority::High as i64 + 1);
     assert_value(&cpp, "USER", EnvPriority::User as i64);
+    assert_value(&cpp, "READ", EnvPriority::User as i64 - 1);
     assert_value(&cpp, "TOTAL", EnvPriority::User as i64 + 1);
+}
+
+#[test]
+fn block_based_index_mode_matches_the_cpp_header() {
+    let Some(header) = read_header("include/rocksdb/table.h") else {
+        return;
+    };
+    let cpp = parse_cpp_enum(&header, "enum class IndexMode");
+
+    // The discriminants come from c.h, but rocksdb_block_based_options_set_index_mode
+    // casts the int straight to this enum, so c.h is only right if it matches.
+    // The count catches a mode added upstream that this crate does not name.
+    assert_value(
+        &cpp,
+        "kStandardOnly",
+        BlockBasedIndexMode::StandardOnly as i64,
+    );
+    assert_value(
+        &cpp,
+        "kStandardDefault",
+        BlockBasedIndexMode::StandardDefault as i64,
+    );
+    assert_value(
+        &cpp,
+        "kStandardRequired",
+        BlockBasedIndexMode::StandardRequired as i64,
+    );
+    assert_value(
+        &cpp,
+        "kCustomDefault",
+        BlockBasedIndexMode::CustomDefault as i64,
+    );
+    assert_value(&cpp, "kCustomOnly", BlockBasedIndexMode::CustomOnly as i64);
+    assert_eq!(cpp.len(), 5, "IndexMode gained a mode: {cpp:?}");
+}
+
+#[test]
+fn read_index_matches_the_cpp_header() {
+    let Some(header) = read_header("include/rocksdb/options.h") else {
+        return;
+    };
+    let cpp = parse_cpp_enum(&header, "enum class ReadIndex");
+
+    // Same reasoning as IndexMode: rocksdb_readoptions_set_read_index casts.
+    assert_value(&cpp, "kDefault", ReadIndex::Default as i64);
+    assert_value(&cpp, "kBuiltin", ReadIndex::Builtin as i64);
+    assert_value(&cpp, "kPreferCustom", ReadIndex::PreferCustom as i64);
+    assert_eq!(cpp.len(), 3, "ReadIndex gained a value: {cpp:?}");
 }
 
 #[test]

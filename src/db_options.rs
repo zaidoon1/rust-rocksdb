@@ -787,7 +787,7 @@ impl BlockBasedOptions {
 
     /// Format version, reserved for backward compatibility.
     ///
-    /// See full [list](https://github.com/facebook/rocksdb/blob/v11.12/include/rocksdb/table.h#L726-L760)
+    /// See full [list](https://github.com/meta/rocksdb/blob/v11.14.0/include/rocksdb/table.h#L778-L811)
     /// of the supported versions.
     ///
     /// Default: 7, which needs RocksDB 10.4.0 or newer to read. Lower it if
@@ -1147,6 +1147,12 @@ impl BlockBasedOptions {
     /// corresponding UDI block in the SST file being opened. When use_udi_as_primary_index is
     /// true, this check is automatically enforced (a missing UDI block is always an error in
     /// primary mode).
+    ///
+    /// Superseded by [`Self::set_index_mode`] with [`BlockBasedIndexMode::StandardRequired`],
+    /// and ignored once that has been called.
+    #[deprecated(
+        note = "deprecated in RocksDB 11.14: use set_index_mode(BlockBasedIndexMode::StandardRequired)"
+    )]
     pub fn set_fail_if_no_udi_on_open(&mut self, val: bool) {
         unsafe {
             ffi::rocksdb_block_based_options_set_fail_if_no_udi_on_open(
@@ -1157,8 +1163,62 @@ impl BlockBasedOptions {
     }
 
     /// Returns the value of the `fail_if_no_udi_on_open` option.
+    ///
+    /// This is the value last passed to [`Self::set_fail_if_no_udi_on_open`], even after
+    /// [`Self::set_index_mode`] overrides it. [`Self::get_index_mode`] returns the mode
+    /// RocksDB will use.
+    #[deprecated(note = "deprecated in RocksDB 11.14: use get_index_mode")]
     pub fn get_fail_if_no_udi_on_open(&self) -> bool {
         unsafe { ffi::rocksdb_block_based_options_get_fail_if_no_udi_on_open(self.inner) != 0 }
+    }
+
+    /// EXPERIMENTAL
+    ///
+    /// Chooses which indexes new SST files are written with and which one reads use by
+    /// default. See [`BlockBasedIndexMode`] for what each mode builds and reads.
+    ///
+    /// Supersedes [`Self::set_use_udi_as_primary_index`] and
+    /// [`Self::set_fail_if_no_udi_on_open`]. Once this has been called, the mode set here
+    /// wins over both, whichever order the calls come in.
+    ///
+    /// Default: [`BlockBasedIndexMode::StandardDefault`]
+    ///
+    /// # Examples
+    ///
+    /// Build RocksDB's trie index into every new file and read through it, keeping the
+    /// standard index as a fallback:
+    ///
+    /// ```
+    /// use rust_rocksdb::{BlockBasedIndexMode, BlockBasedOptions, Options};
+    ///
+    /// let mut table = BlockBasedOptions::default();
+    /// table
+    ///     .set_user_defined_index_factory_from_string("trie_index")
+    ///     .unwrap();
+    /// table.set_index_mode(BlockBasedIndexMode::CustomDefault);
+    /// assert_eq!(table.get_index_mode(), Some(BlockBasedIndexMode::CustomDefault));
+    ///
+    /// let mut opts = Options::default();
+    /// opts.set_block_based_table_factory(&table);
+    /// ```
+    pub fn set_index_mode(&mut self, mode: BlockBasedIndexMode) {
+        unsafe {
+            ffi::rocksdb_block_based_options_set_index_mode(self.inner, mode as c_int);
+        }
+    }
+
+    /// The index mode RocksDB will use.
+    ///
+    /// If [`Self::set_index_mode`] was never called, the mode comes from the deprecated
+    /// setters: [`Self::set_use_udi_as_primary_index`] gives
+    /// [`BlockBasedIndexMode::CustomDefault`], and [`Self::set_fail_if_no_udi_on_open`] on
+    /// its own gives [`BlockBasedIndexMode::StandardRequired`].
+    ///
+    /// [`BlockBasedIndexMode`] covers every mode RocksDB defines today, so `None` only shows
+    /// up if a future release adds one.
+    pub fn get_index_mode(&self) -> Option<BlockBasedIndexMode> {
+        let raw = unsafe { ffi::rocksdb_block_based_options_get_index_mode(self.inner) };
+        BlockBasedIndexMode::try_from_raw(raw)
     }
 
     /// We currently have these format versions: 0 - 1 -- No longer supported. Attempting to
@@ -1542,8 +1602,7 @@ impl BlockBasedOptions {
     ///
     /// Both the standard binary search index and the UDI are always fully built. The standard
     /// index serves as a safety fallback (e.g., for backup/restore or rollback to a non-UDI
-    /// configuration). A future refactor will extract the index abstraction to allow skipping
-    /// the standard index build when the UDI is primary.
+    /// configuration). [`BlockBasedIndexMode::CustomOnly`] skips building it.
     ///
     /// When the UDI is primary:
     /// - All reads automatically use the UDI (ReadOptions::table_index_factory does not
@@ -1578,6 +1637,12 @@ impl BlockBasedOptions {
     /// to resume using the UDI.
     ///
     /// Default: false (UDI is built alongside the standard index as a secondary)
+    ///
+    /// Superseded by [`Self::set_index_mode`] with [`BlockBasedIndexMode::CustomDefault`],
+    /// and ignored once that has been called.
+    #[deprecated(
+        note = "deprecated in RocksDB 11.14: use set_index_mode(BlockBasedIndexMode::CustomDefault)"
+    )]
     pub fn set_use_udi_as_primary_index(&mut self, val: bool) {
         unsafe {
             ffi::rocksdb_block_based_options_set_use_udi_as_primary_index(
@@ -1588,6 +1653,11 @@ impl BlockBasedOptions {
     }
 
     /// Returns the value of the `use_udi_as_primary_index` option.
+    ///
+    /// This is the value last passed to [`Self::set_use_udi_as_primary_index`], even after
+    /// [`Self::set_index_mode`] overrides it. [`Self::get_index_mode`] returns the mode
+    /// RocksDB will use.
+    #[deprecated(note = "deprecated in RocksDB 11.14: use get_index_mode")]
     pub fn get_use_udi_as_primary_index(&self) -> bool {
         unsafe { ffi::rocksdb_block_based_options_get_use_udi_as_primary_index(self.inner) != 0 }
     }
@@ -1602,9 +1672,9 @@ impl BlockBasedOptions {
     /// usual `id=name; option=value; ...` form. `trie_index` is the only factory RocksDB
     /// registers itself.
     ///
-    /// The factory replaces any set earlier. Reads still go through the standard index unless
-    /// [`Self::set_use_udi_as_primary_index`] is on or
-    /// [`ReadOptions::set_table_index_factory_from_string`] selects the UDI for that read.
+    /// The factory replaces any set earlier. Which index reads go through is decided by
+    /// [`Self::set_index_mode`], and per read by [`ReadOptions::set_read_index`]. In the
+    /// default mode, reads still use the standard index.
     ///
     /// # Errors
     ///
@@ -1647,8 +1717,16 @@ impl BlockBasedOptions {
 
     /// Drops the user defined index factory, so new SST files carry only the standard index.
     ///
-    /// Files already written keep their UDI block, and stay readable through the standard
-    /// index.
+    /// The [index mode](Self::set_index_mode) stays as it is, and
+    /// [`BlockBasedIndexMode::CustomDefault`] and [`BlockBasedIndexMode::CustomOnly`] both
+    /// need a factory: a DB opened with either and none fails with `InvalidArgument`, so set
+    /// a standard mode as well.
+    ///
+    /// Files already written keep their UDI block. Those written in a standard mode or in
+    /// `CustomDefault` have a full standard index and stay readable through it. Those
+    /// written in `CustomOnly` have only a stub standard index, and reading one without the
+    /// factory fails. Before clearing it, switch to `CustomDefault` and compact until no
+    /// file written in `CustomOnly` is left.
     pub fn clear_user_defined_index_factory(&mut self) {
         unsafe {
             ffi::rocksdb_block_based_options_clear_user_defined_index_factory(self.inner);
@@ -2808,6 +2886,41 @@ impl Options {
                 new_compaction_service(service).into_ptr(),
             );
         }
+    }
+
+    /// Runs this DB's remote compactions on one process-wide pool instead of
+    /// the `LOW` and `BOTTOM` background pools.
+    ///
+    /// Only takes effect with a [`compaction service`](Self::set_compaction_service).
+    /// While a job waits on the remote worker, it holds neither a `LOW`/`BOTTOM`
+    /// thread nor a slot in the local compaction budget. Jobs that fall back to
+    /// running locally still use those pools and count against the DB's
+    /// background compaction limit. The pool starts with as many workers as the
+    /// largest `LOW + BOTTOM` thread count among participating DBs, at least
+    /// one, grows with outstanding remote work, and shrinks back after 30
+    /// seconds idle.
+    ///
+    /// Each job keeps the setting it was scheduled under; see
+    /// [`CompactionJobInfo::separate_remote_compaction_pool_selected`](crate::event_listener::CompactionJobInfo::separate_remote_compaction_pool_selected).
+    /// Turning it off does not cancel running jobs.
+    ///
+    /// Not saved in OPTIONS files, so set it on every open. Can be changed on a
+    /// live DB with [`set_options`](crate::DBCommon::set_options) and the key
+    /// `use_separate_remote_compaction_pool`.
+    ///
+    /// Default: false
+    pub fn set_use_separate_remote_compaction_pool(&mut self, val: bool) {
+        unsafe {
+            ffi::rocksdb_options_set_use_separate_remote_compaction_pool(
+                self.inner,
+                c_uchar::from(val),
+            );
+        }
+    }
+
+    /// Returns the value of the `use_separate_remote_compaction_pool` option.
+    pub fn get_use_separate_remote_compaction_pool(&self) -> bool {
+        unsafe { ffi::rocksdb_options_get_use_separate_remote_compaction_pool(self.inner) != 0 }
     }
 
     /// Installs a filter that sees every WAL record replayed during recovery
@@ -5240,6 +5353,34 @@ impl Options {
     pub fn get_write_dbid_to_manifest(&self) -> bool {
         let val_u8 = unsafe { ffi::rocksdb_options_get_write_dbid_to_manifest(self.inner) };
         val_u8 != 0
+    }
+
+    /// Commits each OPTIONS file's number to the MANIFEST once the file is
+    /// durable. After a crash, a newer OPTIONS file that never got its commit is
+    /// ignored instead of being taken as the latest.
+    ///
+    /// For a column family create or drop, the commit and the membership change
+    /// are one MANIFEST record. The option itself is saved in OPTIONS files.
+    /// Binaries without this feature ignore the MANIFEST record and keep picking
+    /// the highest-numbered file, but a binary you might roll back to must at
+    /// least know the option name, or it cannot parse the OPTIONS files written
+    /// once this is on.
+    ///
+    /// Upstream marks this experimental.
+    ///
+    /// Default: false
+    pub fn set_track_options_file_number_in_manifest(&mut self, val: bool) {
+        unsafe {
+            ffi::rocksdb_options_set_track_options_file_number_in_manifest(
+                self.inner,
+                c_uchar::from(val),
+            );
+        }
+    }
+
+    /// Returns the value of the `track_options_file_number_in_manifest` option.
+    pub fn get_track_options_file_number_in_manifest(&self) -> bool {
+        unsafe { ffi::rocksdb_options_get_track_options_file_number_in_manifest(self.inner) != 0 }
     }
 
     /// Sets the logger to use.
@@ -8232,6 +8373,41 @@ impl ReadTier {
     }
 }
 
+/// Which index one read goes through, overriding the table's [`BlockBasedIndexMode`].
+///
+/// Used by [`ReadOptions::set_read_index`]. Upstream marks this experimental.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
+pub enum ReadIndex {
+    /// Whatever the table's index mode says: the standard index for the `Standard*` modes,
+    /// the custom index for `CustomDefault` and `CustomOnly`. The default.
+    Default = ffi::rocksdb_readoptions_read_index_default as isize,
+    /// The standard index, whatever the mode. Useful for debugging, for comparing the two
+    /// indexes, or as a temporary fallback. Files written in
+    /// [`CustomOnly`](BlockBasedIndexMode::CustomOnly) mode have no usable standard index, so
+    /// reading them this way fails rather than returning nothing.
+    Builtin = ffi::rocksdb_readoptions_read_index_builtin as isize,
+    /// The custom index for files that have one, the standard index for files that do not,
+    /// such as files written before the factory was configured. Once a file's custom index is
+    /// loaded there is no fallback: failing to create its iterator returns `Corruption`.
+    PreferCustom = ffi::rocksdb_readoptions_read_index_prefer_custom as isize,
+}
+
+impl ReadIndex {
+    /// Decodes a raw `rocksdb::ReadOptions::ReadIndex`.
+    ///
+    /// This covers every value RocksDB defines today, so `None` only means a future release
+    /// added one.
+    pub(crate) fn try_from_raw(raw: c_int) -> Option<Self> {
+        match raw {
+            n if n == ReadIndex::Default as c_int => Some(ReadIndex::Default),
+            n if n == ReadIndex::Builtin as c_int => Some(ReadIndex::Builtin),
+            n if n == ReadIndex::PreferCustom as c_int => Some(ReadIndex::PreferCustom),
+            _ => None,
+        }
+    }
+}
+
 impl ReadOptions {
     // TODO add snapshot setting here
     // TODO add snapshot wrapper structs with proper destructors;
@@ -8413,6 +8589,44 @@ impl ReadOptions {
     pub fn get_read_tier(&self) -> Option<ReadTier> {
         let raw = unsafe { ffi::rocksdb_readoptions_get_read_tier(self.inner) };
         ReadTier::try_from_raw(raw)
+    }
+
+    /// EXPERIMENTAL
+    ///
+    /// Picks the index this read goes through, overriding the table's
+    /// [`BlockBasedIndexMode`]. See [`ReadIndex`] for each choice.
+    ///
+    /// [`Self::set_table_index_factory_from_string`] sets this to
+    /// [`ReadIndex::PreferCustom`] and [`Self::clear_table_index_factory`] sets it back to
+    /// [`ReadIndex::Default`], so call this after them to choose something else.
+    ///
+    /// Default: [`ReadIndex::Default`]
+    ///
+    /// # Examples
+    ///
+    /// Read through the standard index even where the table's mode prefers the custom
+    /// one:
+    ///
+    /// ```
+    /// use rust_rocksdb::{ReadIndex, ReadOptions};
+    ///
+    /// let mut readopts = ReadOptions::default();
+    /// readopts.set_read_index(ReadIndex::Builtin);
+    /// assert_eq!(readopts.get_read_index(), Some(ReadIndex::Builtin));
+    /// ```
+    pub fn set_read_index(&mut self, index: ReadIndex) {
+        unsafe {
+            ffi::rocksdb_readoptions_set_read_index(self.inner, index as c_int);
+        }
+    }
+
+    /// The index set by [`Self::set_read_index`].
+    ///
+    /// [`ReadIndex`] covers every value RocksDB defines today, so `None` only shows up if a
+    /// future release adds one.
+    pub fn get_read_index(&self) -> Option<ReadIndex> {
+        let raw = unsafe { ffi::rocksdb_readoptions_get_read_index(self.inner.cast_const()) };
+        ReadIndex::try_from_raw(raw)
     }
 
     /// Enforce that the iterator only iterates over the same
@@ -8958,14 +9172,15 @@ impl ReadOptions {
     /// name the factory the SST files were written with. `trie_index` is the only factory
     /// RocksDB registers itself.
     ///
-    /// Only needed while the UDI is a secondary index. With
-    /// [`BlockBasedOptions::set_use_udi_as_primary_index`] on, every read already goes
-    /// through the UDI and the factory from the table options wins over this one.
+    /// On success this also sets [`Self::set_read_index`] to [`ReadIndex::PreferCustom`], so
+    /// call that afterwards to choose differently. New code can skip the factory and use
+    /// [`Self::set_read_index`] on its own.
     ///
     /// # Errors
     ///
     /// Returns an error if `value` names no registered factory, or carries settings that
-    /// factory rejects. Either way the previously configured factory is cleared first.
+    /// factory rejects. Either way the previously configured factory is cleared and the read
+    /// index set back to [`ReadIndex::Default`] first.
     pub fn set_table_index_factory_from_string(
         &mut self,
         value: impl AsRef<str>,
@@ -9001,7 +9216,9 @@ impl ReadOptions {
         Some(unsafe { borrowed_string(name, len) })
     }
 
-    /// Drops the user defined index factory, so reads go back to the standard index.
+    /// Drops the user defined index factory and sets [`Self::set_read_index`] back to
+    /// [`ReadIndex::Default`], so reads go back to the index the table's
+    /// [`BlockBasedIndexMode`] picks.
     ///
     /// See [`Self::set_table_index_factory_from_string`].
     pub fn clear_table_index_factory(&mut self) {
@@ -9480,6 +9697,38 @@ impl IngestExternalFileOptions {
             );
         }
     }
+
+    /// Fails the ingestion with `InvalidArgument`, ingesting nothing, if any
+    /// file is already too old for the column family to keep without
+    /// recompacting or deleting it. This keeps out data that, for example, a
+    /// compaction filter should already have processed.
+    ///
+    /// A file is too old when:
+    /// - under leveled or universal compaction, the age of its contents,
+    ///   counted from the creation time recorded in the file, exceeds the
+    ///   effective [`periodic_compaction_seconds`](crate::Options::set_periodic_compaction_seconds),
+    ///   including any default RocksDB picks and, for universal compaction, the
+    ///   effect of `ttl`;
+    /// - under FIFO compaction, its newest data is older than
+    ///   [`ttl`](crate::Options::set_ttl), so FIFO would already drop it.
+    ///
+    /// Nothing is rejected when the relevant setting is 0, or for a file that
+    /// records no time, such as one written by an older `SstFileWriter`.
+    ///
+    /// Default: false
+    pub fn set_reject_too_old_file(&mut self, val: bool) {
+        unsafe {
+            ffi::rocksdb_ingestexternalfileoptions_set_reject_too_old_file(
+                self.inner,
+                c_uchar::from(val),
+            );
+        }
+    }
+
+    /// Returns the value of the `reject_too_old_file` option.
+    pub fn get_reject_too_old_file(&self) -> bool {
+        unsafe { ffi::rocksdb_ingestexternalfileoptions_get_reject_too_old_file(self.inner) != 0 }
+    }
 }
 
 impl Default for IngestExternalFileOptions {
@@ -9776,6 +10025,68 @@ pub enum IndexBlockSearchType {
     /// `uniform_cv_threshold >= 0` on the write path; see
     /// [`BlockBasedOptions::set_uniform_cv_threshold`].
     Auto = ffi::rocksdb_block_based_table_index_block_search_type_auto as isize,
+}
+
+/// Which indexes a block-based SST is written with, and which one reads use by default.
+///
+/// Used by [`BlockBasedOptions::set_index_mode`]. The standard index is the one
+/// [`BlockBasedOptions::set_index_type`] picks. The custom index is built by the factory from
+/// [`BlockBasedOptions::set_user_defined_index_factory_from_string`].
+/// [`ReadOptions::set_read_index`] overrides the default per read.
+///
+/// Upstream's migration path, where each step writes files the next one can read:
+/// `StandardDefault`, then `StandardRequired`, then `CustomDefault`, then `CustomOnly`.
+///
+/// With a factory set, user-defined timestamps only work in `StandardOnly`.
+///
+/// Upstream marks this experimental.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
+pub enum BlockBasedIndexMode {
+    /// Only the standard index is built and used. A configured factory is ignored.
+    StandardOnly = ffi::rocksdb_block_based_table_index_mode_standard_only as isize,
+    /// Both indexes are built and reads use the standard one unless
+    /// [`ReadOptions::set_read_index`] says otherwise. A file without a custom index is read
+    /// through the standard one, with a warning in the log.
+    ///
+    /// The default. Without a factory it is the same as `StandardOnly`.
+    StandardDefault = ffi::rocksdb_block_based_table_index_mode_standard_default as isize,
+    /// Like `StandardDefault`, except that with a factory set, opening a file that has no
+    /// custom index block is an error. Without a factory it is the same as `StandardDefault`.
+    StandardRequired = ffi::rocksdb_block_based_table_index_mode_standard_required as isize,
+    /// Both indexes are built and every read, compaction and checksum verification included,
+    /// goes through the custom one. The standard index stays as a fallback for rollback and
+    /// backup/restore.
+    ///
+    /// Needs a factory, and works with neither the partitioned index
+    /// ([`BlockBasedIndexType::TwoLevelIndexSearch`]) nor
+    /// [partitioned filters](BlockBasedOptions::set_partition_filters).
+    CustomDefault = ffi::rocksdb_block_based_table_index_mode_custom_default as isize,
+    /// Only the custom index is built. The standard one is a stub that cannot serve reads, so
+    /// there is no fallback. Needs [format version](BlockBasedOptions::set_format_version) 6
+    /// or later, which lets the footer mark the file so older readers refuse it instead of
+    /// reading the stub as an empty table. Rolling back means switching to `CustomDefault`
+    /// and compacting until every file has both indexes again.
+    ///
+    /// Same requirements as `CustomDefault`.
+    CustomOnly = ffi::rocksdb_block_based_table_index_mode_custom_only as isize,
+}
+
+impl BlockBasedIndexMode {
+    /// Decodes a raw `rocksdb::BlockBasedTableOptions::IndexMode`.
+    ///
+    /// This covers every mode RocksDB defines today, so `None` only means a future release
+    /// added one.
+    pub(crate) fn try_from_raw(raw: c_int) -> Option<Self> {
+        match raw {
+            n if n == Self::StandardOnly as c_int => Some(Self::StandardOnly),
+            n if n == Self::StandardDefault as c_int => Some(Self::StandardDefault),
+            n if n == Self::StandardRequired as c_int => Some(Self::StandardRequired),
+            n if n == Self::CustomDefault as c_int => Some(Self::CustomDefault),
+            n if n == Self::CustomOnly as c_int => Some(Self::CustomOnly),
+            _ => None,
+        }
+    }
 }
 
 pub struct FifoCompactOptions {
@@ -10451,6 +10762,48 @@ impl CompactOptions {
             ffi::rocksdb_compactoptions_set_target_path_id(self.inner, val);
         }
     }
+
+    /// Turns this compaction into a repair for lost blob files: a value that
+    /// points into a blob file missing from the compaction's input version
+    /// becomes a deletion at its original sequence number, instead of failing
+    /// the compaction.
+    ///
+    /// This deliberately throws data away. It is meant for offline repair
+    /// after [best-efforts recovery](crate::Options::set_best_efforts_recovery).
+    /// A wide-column entity keeps the columns that are still available and is
+    /// deleted only when none remain; if only its default column is lost, a
+    /// plain `get` returns an empty value. Legacy BlobDB is not supported.
+    ///
+    /// The check reads blob indices and version metadata, so it does not
+    /// notice a blob file that is gone from disk but still listed in the
+    /// metadata. Compaction filters, merges and blob garbage collection may
+    /// still need to read blob values and can still fail.
+    ///
+    /// Applies only to the `compact_range` call these options are passed to.
+    /// The selected files are rewritten, bottommost ones included even when
+    /// [`set_bottommost_level_compaction`](Self::set_bottommost_level_compaction)
+    /// is [`Skip`](BottommostLevelCompaction::Skip). The repair always runs
+    /// locally, bypassing any
+    /// [compaction service](crate::Options::set_compaction_service).
+    ///
+    /// `compact_range_opt` and `compact_range_cf_opt` drop RocksDB's status, so
+    /// a refused or failed repair is silent. Under FIFO compaction, for
+    /// example, RocksDB returns `NotSupported` and rewrites nothing. Read the
+    /// affected keys back to confirm the repair ran.
+    ///
+    /// Default: false
+    pub fn set_skip_missing_blob_files(&mut self, val: bool) {
+        unsafe {
+            ffi::rocksdb_compactoptions_set_skip_missing_blob_files(self.inner, c_uchar::from(val));
+        }
+    }
+
+    /// Returns the current `skip_missing_blob_files` setting.
+    ///
+    /// See [`Self::set_skip_missing_blob_files`] for what this controls.
+    pub fn get_skip_missing_blob_files(&self) -> bool {
+        unsafe { ffi::rocksdb_compactoptions_get_skip_missing_blob_files(self.inner) != 0 }
+    }
 }
 
 pub struct WaitForCompactOptions {
@@ -10682,6 +11035,31 @@ impl ImportColumnFamilyOptions {
     /// See [`Self::set_move_files`] for what this controls.
     pub fn get_move_files(&self) -> bool {
         unsafe { ffi::rocksdb_import_column_family_options_get_move_files(self.inner) != 0 }
+    }
+
+    /// Fails the import with `InvalidArgument` if any file is already too old
+    /// for the column family to keep, judged as in
+    /// [`IngestExternalFileOptions::set_reject_too_old_file`]. The file's age
+    /// comes from the `file_creation_time` in the import metadata, or from the
+    /// file itself when the metadata has none.
+    ///
+    /// Default: false
+    pub fn set_reject_too_old_file(&mut self, val: bool) {
+        unsafe {
+            ffi::rocksdb_import_column_family_options_set_reject_too_old_file(
+                self.inner,
+                c_uchar::from(val),
+            );
+        }
+    }
+
+    /// Returns the current `reject_too_old_file` setting.
+    ///
+    /// See [`Self::set_reject_too_old_file`] for what this controls.
+    pub fn get_reject_too_old_file(&self) -> bool {
+        unsafe {
+            ffi::rocksdb_import_column_family_options_get_reject_too_old_file(self.inner) != 0
+        }
     }
 }
 

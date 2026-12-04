@@ -1,10 +1,14 @@
 mod util;
 
-use rust_rocksdb::{DB, FlushOptions, Options, event_listener::*};
+use rust_rocksdb::{
+    ColumnFamilyDescriptor, DB, DBWithThreadMode, FlushOptions, MultiThreaded, Options,
+    event_listener::*,
+};
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::*;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use util::DBPath;
 
 #[derive(Default, Clone)]
@@ -208,6 +212,8 @@ fn test_event_listener_basic() {
     }
     let mut fopts = FlushOptions::default();
     fopts.set_wait(true);
+    // Without this, `flush_opt` may return before `on_flush_completed` has run.
+    fopts.set_listener_wait(true);
     db.flush_opt(&fopts).unwrap();
     assert_ne!(counter.flush.load(Ordering::SeqCst), 0);
     assert_eq!(counter.manual_flush.load(Ordering::SeqCst), 1);
@@ -353,4 +359,77 @@ fn corrupt_sst_file<P: AsRef<Path>>(db: &DB, path: P) {
     let mut file = std::fs::File::create(sst_path).unwrap();
     file.write_all(b"sad").unwrap();
     file.sync_all().unwrap();
+}
+
+/// Records which column families' flushes have been reported, after holding
+/// the default column family's report back for a while.
+#[derive(Clone, Default)]
+struct SlowDefaultFlushListener {
+    default_entered: Arc<AtomicBool>,
+    reported: Arc<Mutex<Vec<String>>>,
+}
+
+impl EventListener for SlowDefaultFlushListener {
+    fn on_flush_completed(&self, info: &FlushJobInfo) {
+        let cf = String::from_utf8_lossy(&info.cf_name().unwrap_or_default()).into_owned();
+        if cf == "default" {
+            self.default_entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.reported.lock().unwrap().push(cf);
+    }
+}
+
+#[test]
+fn flush_with_listener_wait_returns_after_on_flush_completed() {
+    // `Flush(wait=true)` alone can return as soon as the flush result is
+    // committed (options.h). It then waits on a condition variable that any
+    // background job signals, so a flush of another column family finishing
+    // while the default one's listener runs wakes it early. With
+    // `listener_wait`, it also waits for this flush's listener.
+    let path = DBPath::new("_rust_rocksdb_flush_listener_wait");
+    let listener = SlowDefaultFlushListener::default();
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    // Enough threads to run the second flush during the first one's listener.
+    opts.set_max_background_jobs(8);
+    opts.add_event_listener(listener.clone());
+    let db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(
+        &opts,
+        &path,
+        [
+            ColumnFamilyDescriptor::new("default", Options::default()),
+            ColumnFamilyDescriptor::new("other", Options::default()),
+        ],
+    )
+    .unwrap();
+    let other = db.cf_handle("other").unwrap();
+    db.put(b"k", b"v").unwrap();
+    db.put_cf(&other, b"k", b"v").unwrap();
+
+    let mut fopts = FlushOptions::default();
+    fopts.set_listener_wait(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Bounded, so a listener that never runs fails the assertion
+            // below instead of hanging the test.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !listener.default_entered.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            db.flush_cf(&other).unwrap();
+        });
+        db.flush_opt(&fopts).unwrap();
+        assert!(
+            listener
+                .reported
+                .lock()
+                .unwrap()
+                .contains(&"default".to_owned()),
+            "flush returned before its listener reported"
+        );
+    });
 }

@@ -2,19 +2,179 @@
 
 ## Unreleased
 
-### New APIs
+### RocksDB 11.14
 
-- feat: add `DBRawIterator::prepare_value`, which loads a value that
-  `ReadOptions::set_allow_unprepared_value` deferred (for example a value in a
-  blob file). (Kirollos Morkos) ([#334](https://github.com/zaidoon1/rust-rocksdb/pull/334))
+- feat(librocksdb-sys): upgrade the bundled RocksDB submodule to 11.14.0,
+  which also covers 11.13.0 through 11.13.2. Adds the
+  `RemoteCompactInputBlobFileCount` and `RemoteCompactBlobResultDeclinedCount`
+  tickers to the generated enum. Upstream removed and changed no C API
+  function, so nothing in this crate breaks. Release notes:
+  [11.13.0 and 11.14.0](https://github.com/meta/rocksdb/blob/v11.14.0/HISTORY.md).
+  ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
+- feat: wrap the C API that 11.13 and 11.14 added. Each setter has a
+  matching getter.
+  - `BlockBasedOptions::set_index_mode`, with the new `BlockBasedIndexMode`
+    enum, chooses which indexes an SST is written with and which one reads
+    use. `ReadOptions::set_read_index`, with the new `ReadIndex` enum,
+    overrides that per read. `TableProperties::standard_index_is_stub` is
+    true for files written in `BlockBasedIndexMode::CustomOnly`. Upstream
+    marks all three experimental. Both enums derive `Hash`.
+  - `TransactionDB` gets the batched pinned reads `DB` has:
+    `batched_multi_get_pinned`, which returns one `DBPinnableSlice` per key,
+    and `batched_multi_get_pinned_batch`, which keeps every value in one
+    `DBPinnableBatch` and so, with the bundled RocksDB, skips a native
+    allocation and free per found key. Each comes with `_opt`, `_cf` and
+    `_cf_opt` variants. A call is one native `MultiGet`, with results in input
+    order, and reads every key at one point in time. Under
+    `TxnDBWritePolicy::WritePrepared` and `WriteUnprepared`, RocksDB's
+    `MultiGet` reads each key at its own sequence number, so a call of two
+    keys or more without a `ReadOptions::set_snapshot` snapshot holds one of
+    its own for the read. Prepared but uncommitted writes stay hidden. Those
+    two policies read key by key, so they ignore `sorted_input` and
+    `ReadOptions::set_value_size_soft_limit` and don't count the call in the
+    `NumberMultiget*` tickers. A C++ exception from RocksDB comes back as an
+    error. Linked to a RocksDB installed on the system instead of the bundled
+    one, the reads cannot take a snapshot of their own, so set one under those
+    two policies; `TransactionDB::batched_multi_get_is_point_in_time` says
+    which applies.
+  - `IngestExternalFileOptions::set_reject_too_old_file` and
+    `ImportColumnFamilyOptions::set_reject_too_old_file` refuse files whose
+    data is already older than `periodic_compaction_seconds`, or `ttl` under
+    FIFO compaction.
+  - `CompactOptions::set_skip_missing_blob_files` turns a `compact_range_opt`
+    into an offline repair that deletes values whose blob file is gone.
+    `compact_range_opt` cannot report the repair's errors.
+  - `Options::set_use_separate_remote_compaction_pool` runs remote
+    compactions on one process-wide pool. `CompactionJobInfo` and
+    `SubcompactionJobInfo` gain `separate_remote_compaction_pool_selected`,
+    which says whether a job was scheduled on it.
+  - `Options::set_track_options_file_number_in_manifest` (experimental)
+    commits each OPTIONS file's number to the MANIFEST.
+  - `TraceOptions::set_include_read_write_options` records each traced
+    call's read or write options, and replay uses them.
+- deprecated: `BlockBasedOptions::set_use_udi_as_primary_index`,
+  `set_fail_if_no_udi_on_open` and their getters, as upstream deprecated
+  them. Use `set_index_mode` with `BlockBasedIndexMode::CustomDefault` or
+  `BlockBasedIndexMode::StandardRequired`. Once `set_index_mode` is called,
+  its mode wins over both, whichever order the calls come in. They still
+  work.
+- build(librocksdb-sys): the `coroutines` feature follows RocksDB's new folly
+  pin. It links libunwind, no longer links `boost_regex` or `boost_system`,
+  and finds the boost libraries under `lib64` as well as `lib`.
+  `scripts/build_folly.sh` rewrites the new pin's libaio download URL. Rerun
+  `scripts/build_folly.sh` after upgrading, since the folly commit changed.
+  It now removes an install built from another folly commit first. Before,
+  the rerun left each changed dependency's old `installed/<name>-<hash>`
+  directory beside the new one, and `build.rs` panicked on the pair. libevent
+  and libsodium are found under `lib64` as well as `lib`, as folly.mk finds
+  libevent.
+- fix: 11.14 inserts a `READ` thread pool before `USER` in `Env::Priority`.
+  `EnvPriority::User` is now 4 to match, so `CompactionServiceJobInfo::priority`
+  keeps decoding `USER` correctly and returns `None` for `READ`, which has no
+  variant. Without this, it would have returned `None` for `USER` and reported
+  `READ` as `User`. Code that casts `EnvPriority::User` to an integer sees 4
+  instead of 3. The `User` docs no longer call it a thread pool, since
+  upstream says it isn't one.
+
+These upstream changes are visible through this crate's API:
+
+- behavior: with `set_max_bgerror_resume_count` at 0 or below, which turns
+  auto-resume off, a retryable or file-scoped IO error during a flush or
+  compaction is now a hard background error. Writes stop until `resume` is
+  called. Compaction errors used to be retried silently, and flush errors
+  with a healthy WAL let writes continue.
+- behavior: `create_cf` now runs the table factory option validation that
+  opening a DB runs, and returns `InvalidArgument` instead of creating a
+  column family that the next open would reject.
+- behavior: with `ReadOptions::set_async_io`, asynchronous reads are now
+  charged to the rate limiter from `Options::set_ratelimiter` at
+  `ReadOptions::set_rate_limiter_priority`, like synchronous reads. On files
+  opened with `set_use_direct_reads`, `multi_get` now reads each data block
+  with its own asynchronous read instead of one merged synchronous read.
+- behavior: files added by `ingest_external_file` keep the creation and
+  oldest ancestor times recorded in the file, capped at the current time,
+  instead of taking the time they were ingested. Ingesting old data can
+  therefore make it due for periodic compaction or TTL soon afterwards.
+  Files written by `SstFileWriter` now record a creation time.
+- fix: with `set_recycle_log_file_num` above 0, an obsolete WAL could be
+  reused while its old writer was still open. Closing that writer truncated
+  the reused file, so writes past that point, including acknowledged sync
+  writes, were lost on the next reopen.
+- fix: two data-loss bugs with `set_min_tombstones_for_range_conversion`. An
+  iterator could turn the deletions around keys added by
+  `ingest_external_file` into a range tombstone that deleted those keys, and
+  an iterator with `ReadTier::Memtable` could insert a range tombstone that
+  deleted live keys stored only in SST files.
+- fix: `multi_get` could report existing keys as missing when they are
+  outside the prefix extractor's domain, with `set_partition_filters(true)`,
+  `set_whole_key_filtering(false)` and `set_decouple_partitioned_filters(false)`,
+  or with files written that way by older versions. `get` was not affected.
+- fix: with `set_format_version(8)` and RocksDB's built-in reverse bytewise
+  comparator, which this crate only reaches through an OPTIONS file loaded by
+  `Options::load_latest` or `get_options_from_string`, reads and iteration
+  could miss keys and compactions could fail with `Corruption`. Files that
+  11.10 through 11.13 wrote are now read correctly. Upstream reports that
+  other comparators, which includes every comparator created through this
+  crate, were not affected.
+- fix: `try_catch_up_with_primary` could install a column family with no
+  files and still return `Ok` when the primary switched to a new MANIFEST
+  during the catch-up.
+- perf: on a primary, `snapshot` and dropping a snapshot no longer take the
+  DB mutex in the common case. The snapshot list is split into 16 shards, so
+  threads creating and releasing snapshots no longer serialize on one lock or
+  wait behind flushes and compactions.
+- perf: perf context counter updates cost about 60% less at
+  `PerfStatsLevel::EnableCount`.
+
+### Fixes
+
+- fix: `DB::batched_multi_get_pinned`, `batched_multi_get_cf`,
+  `batched_multi_get_cf_slice`, `multi_get_pinned` and their variants no
+  longer go through upstream's `rocksdb_batched_multi_get_cf_slice`, which
+  holds the values in `new[]` arrays and doesn't catch. A C++ exception
+  during the read leaked those arrays and kept the block cache entries their
+  values pinned, and an error message it failed to allocate came back as
+  `Ok(None)`. Vendored builds now read through RocksDB's C++ `MultiGet` and
+  own every value until the call returns. System builds still use the C
+  function.
+- fix: on Windows MSVC targets, builds against a system RocksDB
+  (`ROCKSDB_LIB_DIR` or pkg-config) compiled the crate's C++ shim without
+  exception unwinding. cl.exe built it anyway and skipped the destructors
+  between a throw and its catch, so a C++ exception during a call leaked
+  what the shim held, such as the default column family handle a batched read
+  creates; clang-cl refused to build it. The shim now gets `/EHs`, and fails
+  to compile without unwinding. The build also stops, saying which options
+  to change, if `CXXFLAGS`, `CXX`, `CL` or `_CL_` brings back the `c` of
+  `/EHsc`: it tells the compiler `extern "C"` functions never throw, and
+  clang-cl then drops the catches around calls to them. Remove the option,
+  or follow it with `/EHc-`.
 
 ### Performance
 
+- perf: the batched pinned reads of `DB` and `TransactionDB` keep the key
+  slices and per-key results of up to 32 keys, RocksDB's own MultiGet batch,
+  on the stack, so the returned `Vec` is the only heap allocation Rust makes
+  for them. Keys taken by value are held there too unless 32 of them would
+  take more than 1 KiB. With the bundled RocksDB, the values and statuses
+  RocksDB reads into are on the stack as well, up to 32 keys. Each found
+  value's bytes now come back with the read instead of through one more C call
+  per value. Vendored `DB` builds no longer create and free a default column
+  family handle per call, and an empty `batched_multi_get_pinned_batch` no
+  longer calls into RocksDB. On 4,096 cached keys,
+  `DB::batched_multi_get_pinned` takes 11% less time at 1 key and 8% less at 4
+  keys, and `DB::batched_multi_get_pinned_batch` 6% less at 1 key. At 32 keys
+  the difference is within 1%, which is noise.
 - perf: probers built without caller-supplied options (`prefix_prober`,
   `prefix_prober_cf`, `OwnedPrefixProber::new` and `OwnedPrefixProber::new_cf`)
   share one static `ReadOptions` instead of creating and destroying a C++
   `ReadOptions` each. Creating and dropping a prober takes 10% fewer
   instructions. ([#329](https://github.com/zaidoon1/rust-rocksdb/pull/329))
+
+### New APIs
+
+- feat: add `DBRawIterator::prepare_value`, which loads a value that
+  `ReadOptions::set_allow_unprepared_value` deferred (for example a value in a
+  blob file). (Kirollos Morkos) ([#334](https://github.com/zaidoon1/rust-rocksdb/pull/334))
 
 ## 0.54.1 (2026-11-18)
 

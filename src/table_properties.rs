@@ -111,9 +111,17 @@ impl<'a> TableProperties<'a> {
     }
 
     /// Whether the UDI is the primary index for reads. The standard index is still fully
-    /// populated alongside it.
+    /// populated alongside it, except in
+    /// [`CustomOnly`](crate::BlockBasedIndexMode::CustomOnly) files, where it is a stub.
     pub fn udi_is_primary_index(&self) -> bool {
         unsafe { ffi::rocksdb_table_properties_udi_is_primary_index(self.inner) != 0 }
+    }
+
+    /// Whether the standard index is only a stub that satisfies the file format and cannot
+    /// serve reads. True for files written in
+    /// [`CustomOnly`](crate::BlockBasedIndexMode::CustomOnly) mode.
+    pub fn standard_index_is_stub(&self) -> bool {
+        unsafe { ffi::rocksdb_table_properties_standard_index_is_stub(self.inner) != 0 }
     }
 
     /// Size of the filter block.

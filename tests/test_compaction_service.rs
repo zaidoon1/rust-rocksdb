@@ -18,6 +18,7 @@ use rust_rocksdb::compaction_service::{
     CompactionServiceOptionsOverride, OpenAndCompactCancellationToken, OpenAndCompactOptions,
     ScheduleResponse, open_and_compact, open_and_compact_with_options,
 };
+use rust_rocksdb::event_listener::{CompactionJobInfo, EventListener, SubcompactionJobInfo};
 use rust_rocksdb::{DB, Env, Options};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -507,5 +508,118 @@ fn shutting_down_the_primary_tells_the_service_to_stop_waiting() {
     assert!(
         state.cancel_count() > 0,
         "dropping the DB should have told the service to stop waiting"
+    );
+}
+
+/// The remote-pool flag every compaction and subcompaction callback reported.
+#[derive(Clone, Default)]
+struct PoolFlags {
+    compactions: Arc<Mutex<Vec<bool>>>,
+    subcompactions: Arc<Mutex<Vec<bool>>>,
+}
+
+impl EventListener for PoolFlags {
+    fn on_compaction_completed(&self, info: &CompactionJobInfo) {
+        self.compactions
+            .lock()
+            .unwrap()
+            .push(info.separate_remote_compaction_pool_selected());
+    }
+
+    fn on_subcompaction_completed(&self, info: &SubcompactionJobInfo) {
+        self.subcompactions
+            .lock()
+            .unwrap()
+            .push(info.separate_remote_compaction_pool_selected());
+    }
+}
+
+/// Runs one manual compaction through a worker with the separate remote pool
+/// on or off, and returns what the listener saw.
+fn compact_with_pool(
+    name: &str,
+    behavior: WorkerBehavior,
+    separate_pool: bool,
+) -> (Vec<bool>, Vec<bool>, Arc<WorkerState>) {
+    let path = DBPath::new(name);
+    let service = LocalWorkerService::new(&path, behavior);
+    let state = service.state();
+    let flags = PoolFlags::default();
+    let mut opts = primary_options();
+    opts.set_compaction_service(service);
+    opts.set_use_separate_remote_compaction_pool(separate_pool);
+    opts.add_event_listener(flags.clone());
+    let db = DB::open(&opts, &path).unwrap();
+
+    seed_overlapping_sst_files(&db);
+    db.compact_range(None::<&[u8]>, None::<&[u8]>);
+    assert_all_keys_readable(&db);
+    drop(db);
+
+    let compactions = flags.compactions.lock().unwrap().clone();
+    let subcompactions = flags.subcompactions.lock().unwrap().clone();
+    (compactions, subcompactions, state)
+}
+
+#[test]
+fn compaction_job_info_reports_the_separate_remote_pool() {
+    let (on, _, state) = compact_with_pool(
+        "_rust_rocksdb_compaction_service_pool_on",
+        WorkerBehavior::Compact,
+        true,
+    );
+    assert!(
+        !state.recorded_jobs().is_empty(),
+        "the job should have gone to the worker"
+    );
+    assert!(!on.is_empty(), "the compaction should have completed");
+    assert!(on.iter().all(|&selected| selected), "{on:?}");
+
+    let (off, _, _) = compact_with_pool(
+        "_rust_rocksdb_compaction_service_pool_off",
+        WorkerBehavior::Compact,
+        false,
+    );
+    assert!(!off.is_empty(), "the compaction should have completed");
+    assert!(off.iter().all(|&selected| !selected), "{off:?}");
+}
+
+#[test]
+fn local_fallback_subcompactions_keep_the_pool_chosen_at_schedule_time() {
+    // The worker refuses, so the compaction runs locally. Upstream: each
+    // coordinator keeps the setting chosen when it was scheduled, including
+    // its local subcompactions, and a subcompaction reports its parent's pool.
+    let (compactions, subcompactions, _) = compact_with_pool(
+        "_rust_rocksdb_compaction_service_pool_local_on",
+        WorkerBehavior::RefuseWithUseLocal,
+        true,
+    );
+    assert!(!compactions.is_empty());
+    assert!(
+        !subcompactions.is_empty(),
+        "a local compaction runs at least one subcompaction"
+    );
+    assert!(
+        compactions.iter().all(|&selected| selected),
+        "{compactions:?}"
+    );
+    assert!(
+        subcompactions.iter().all(|&selected| selected),
+        "{subcompactions:?}"
+    );
+
+    let (compactions, subcompactions, _) = compact_with_pool(
+        "_rust_rocksdb_compaction_service_pool_local_off",
+        WorkerBehavior::RefuseWithUseLocal,
+        false,
+    );
+    assert!(!subcompactions.is_empty());
+    assert!(
+        compactions.iter().all(|&selected| !selected),
+        "{compactions:?}"
+    );
+    assert!(
+        subcompactions.iter().all(|&selected| !selected),
+        "{subcompactions:?}"
     );
 }

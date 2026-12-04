@@ -517,6 +517,19 @@ impl CompactionJobInfo {
         unsafe { ffi::rocksdb_compactionjobinfo_job_id(self.inner) }
     }
 
+    /// Whether this job was scheduled on the separate remote compaction pool, which RocksDB
+    /// does when a [compaction service](crate::Options::set_compaction_service) is set and
+    /// [`Options::set_use_separate_remote_compaction_pool`](crate::Options::set_use_separate_remote_compaction_pool)
+    /// is on.
+    ///
+    /// Captured when the job was scheduled, so a later
+    /// [`set_options`](crate::DBCommon::set_options) does not change it.
+    pub fn separate_remote_compaction_pool_selected(&self) -> bool {
+        unsafe {
+            ffi::rocksdb_compactionjobinfo_separate_remote_compaction_pool_selected(self.inner) != 0
+        }
+    }
+
     /// The number of compaction input files (table files).
     pub fn num_input_files(&self) -> usize {
         unsafe { ffi::rocksdb_compactionjobinfo_num_input_files(self.inner) }
@@ -977,6 +990,16 @@ impl SubcompactionJobInfo {
     /// The id of the job (which could be flush or compaction) that created the file.
     pub fn job_id(&self) -> i32 {
         unsafe { ffi::rocksdb_subcompactionjobinfo_job_id(self.inner) }
+    }
+
+    /// Whether the parent compaction was scheduled on the separate remote compaction pool.
+    ///
+    /// See [`CompactionJobInfo::separate_remote_compaction_pool_selected`].
+    pub fn separate_remote_compaction_pool_selected(&self) -> bool {
+        unsafe {
+            ffi::rocksdb_subcompactionjobinfo_separate_remote_compaction_pool_selected(self.inner)
+                != 0
+        }
     }
 
     /// Sub-compaction job id, which is only unique within the same compaction, so use both

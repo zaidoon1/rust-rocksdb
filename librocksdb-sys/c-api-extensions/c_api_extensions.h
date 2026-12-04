@@ -53,12 +53,33 @@ rust_rocksdb_options_get_open_files_async(rocksdb_options_t*);
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_resume(rocksdb_t*, char**);
 
 /* -------------------------------------------------------------------------
- * Batch-owned pinned MultiGet results
+ * Batched pinned MultiGet
  *
- * The upstream batched C API allocates one rocksdb_pinnableslice_t wrapper
- * per successful key. This additive API keeps the PinnableSlice values in one
- * owner so Rust can borrow every result without per-key wrapper allocation.
+ * Every function here reads all `num_keys` keys with one MultiGet and catches
+ * C++ exceptions into `*errptr`. Vendored builds own every value through the
+ * call, so an exception leaks nothing; system builds call upstream's
+ * `*_batched_multi_get_cf_slice`, which can leak if MultiGet throws. A null
+ * `column_family` selects the default column family.
+ *
+ * `snapshot_if_unset`: when non-zero, `options` has no snapshot and there are
+ * two keys or more, the read holds one snapshot for the whole call. Pass it
+ * for WritePrepared and WriteUnprepared TransactionDBs, whose MultiGet
+ * otherwise reads each key at its own sequence number. System builds ignore
+ * it, which `rust_rocksdb_batched_multi_get_snapshot_if_unset_supported`
+ * reports.
+ *
+ * The TransactionDB functions need RocksDB 11.14 in system builds. Against
+ * older headers they compile and set `*errptr`.
  * ------------------------------------------------------------------------- */
+
+/* 1 if the TransactionDB functions below honour `snapshot_if_unset`, 0 in
+   system builds, which reach MultiGet only through the C API and so cannot
+   give it a snapshot without changing the caller's options. */
+extern ROCKSDB_LIBRARY_API unsigned char
+rust_rocksdb_batched_multi_get_snapshot_if_unset_supported(void);
+
+/* One owner for all of a read's values, so Rust can borrow every result
+   without a wrapper allocation per key. */
 typedef struct rust_rocksdb_pinnable_batch_t rust_rocksdb_pinnable_batch_t;
 
 enum {
@@ -70,12 +91,17 @@ enum {
   rust_rocksdb_pinnable_batch_out_of_range = 3,
 };
 
-/* A null `column_family` selects the default column family. */
 extern ROCKSDB_LIBRARY_API rust_rocksdb_pinnable_batch_t*
 rust_rocksdb_batched_multi_get_pinned(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys, unsigned char sorted_input, char** errptr);
+extern ROCKSDB_LIBRARY_API rust_rocksdb_pinnable_batch_t*
+rust_rocksdb_transactiondb_batched_multi_get_pinned(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    unsigned char snapshot_if_unset, char** errptr);
 extern ROCKSDB_LIBRARY_API size_t rust_rocksdb_pinnable_batch_len(
     const rust_rocksdb_pinnable_batch_t* batch);
 /* `value` and `error` are borrowed from `batch` and dangle once it is
@@ -86,9 +112,45 @@ extern ROCKSDB_LIBRARY_API unsigned char rust_rocksdb_pinnable_batch_get(
     size_t* error_len);
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_pinnable_batch_destroy(
     rust_rocksdb_pinnable_batch_t* batch);
-/* `column_family` must not be null, unlike
-   `rust_rocksdb_batched_multi_get_pinned` above.
-   The caller owns and must release: each non-null `values[i]` with
+
+/* One found value with its own owner. */
+typedef struct rust_rocksdb_pinned_value_t rust_rocksdb_pinned_value_t;
+
+/* One key's result. A found key has `value` (owned; release it with
+   `rust_rocksdb_pinned_value_destroy`) and its bytes in `data`/`size`, which
+   stay valid until `value` is released. A failed key has `error`, a
+   NUL-terminated message owned by the caller and released with
+   `rocksdb_free`. A key that is not found has neither. */
+typedef struct rust_rocksdb_pinned_result_t {
+  rust_rocksdb_pinned_value_t* value;
+  const char* data;
+  size_t size;
+  char* error;
+} rust_rocksdb_pinned_result_t;
+
+/* Overwrites every one of `results[0..num_keys)`, whatever it held. Returns 1
+   once every result is filled in. Returns 0 if the read failed as a whole:
+   every result is then empty, and `*errptr` holds the reason unless memory
+   ran out before it could be saved. */
+extern ROCKSDB_LIBRARY_API unsigned char
+rust_rocksdb_batched_multi_get_pinned_values(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    rust_rocksdb_pinned_result_t* results, char** errptr);
+extern ROCKSDB_LIBRARY_API unsigned char
+rust_rocksdb_transactiondb_batched_multi_get_pinned_values(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    unsigned char snapshot_if_unset, rust_rocksdb_pinned_result_t* results,
+    char** errptr);
+extern ROCKSDB_LIBRARY_API void rust_rocksdb_pinned_value_destroy(
+    rust_rocksdb_pinned_value_t* value);
+
+/* Superseded by `rust_rocksdb_batched_multi_get_pinned_values` and kept for
+   callers of earlier releases. `column_family` must not be null. The caller
+   owns and must release: each non-null `values[i]` with
    `rocksdb_pinnableslice_destroy`, each non-null per-key `errors[i]` with
    `rocksdb_free`, and `*errptr` with `rocksdb_free`. */
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_batched_multi_get_cf_slice_safe(

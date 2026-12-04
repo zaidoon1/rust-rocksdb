@@ -27,6 +27,9 @@ use std::str;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use crate::batched_multi_get::{
+    pinnable_batch, pinned_values, with_key_slices, with_owned_key_slices,
+};
 use crate::column_family::ColumnFamilyTtl;
 use crate::db_iterator::IterReadOptions;
 use crate::ffi_util::CSlice;
@@ -637,37 +640,12 @@ pub struct DBWithThreadModeInner {
     inner: *mut ffi::rocksdb_t,
 }
 
-struct OwnedColumnFamilyHandle {
-    inner: *mut ffi::rocksdb_column_family_handle_t,
-}
-
-struct PinnedMultiGetOutput {
-    values: Vec<*mut ffi::rocksdb_pinnableslice_t>,
-    errors: Vec<*mut c_char>,
-}
-
 /// The result of one `rocksdb_create_iterators` call: the iterator handles
 /// plus the single `ReadOptions` they were all created from, which each
 /// iterator must keep alive.
 struct CreatedIterators {
     readopts: Arc<ReadOptions>,
     handles: Vec<*mut ffi::rocksdb_iterator_t>,
-}
-
-impl OwnedColumnFamilyHandle {
-    fn default_for(db: *mut ffi::rocksdb_t) -> Self {
-        Self {
-            inner: unsafe { ffi::rocksdb_get_default_column_family_handle(db) },
-        }
-    }
-}
-
-impl Drop for OwnedColumnFamilyHandle {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::rocksdb_column_family_handle_destroy(self.inner);
-        }
-    }
 }
 
 impl DBInner for DBWithThreadModeInner {
@@ -2573,17 +2551,12 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         let Some(first) = keys.next() else {
             return Vec::new();
         };
-        // Decide before collecting. A single key does not benefit from the
-        // native batch, and buying a key-slice vector, two result vectors and
-        // a default column family handle to do one point lookup is a loss.
+        // A single key does not benefit from the native batch.
         let Some(second) = keys.next() else {
             return vec![self.get_pinned_opt(first.as_ref(), readopts)];
         };
-        let mut owned_keys = Vec::with_capacity(2 + keys.size_hint().0);
-        owned_keys.push(first);
-        owned_keys.push(second);
-        owned_keys.extend(keys);
-        self.batched_multi_get_pinned_owned(&owned_keys, false, readopts)
+        let keys = iter::once(first).chain(iter::once(second)).chain(keys);
+        self.batched_multi_get_pinned_owned(ptr::null_mut(), keys, false, readopts)
     }
 
     /// Returns pinned values associated with the given keys and column families
@@ -2645,8 +2618,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]>,
         I: IntoIterator<Item = K>,
     {
-        let owned_keys: Vec<K> = keys.into_iter().collect();
-        self.batched_multi_get_pinned_owned(&owned_keys, sorted_input, readopts)
+        self.batched_multi_get_pinned_owned(ptr::null_mut(), keys, sorted_input, readopts)
     }
 
     /// Returns pinned values for keys in one column family using one native batch.
@@ -2680,9 +2652,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]>,
         I: IntoIterator<Item = K>,
     {
-        let owned_keys: Vec<K> = keys.into_iter().collect();
-        let key_slices = Self::key_slices(&owned_keys);
-        self.batched_multi_get_pinned_inner(cf.inner(), &key_slices, sorted_input, readopts)
+        self.batched_multi_get_pinned_owned(cf.inner(), keys, sorted_input, readopts)
     }
 
     /// Returns one owner for all default-column-family pinned results.
@@ -2714,9 +2684,9 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]>,
         I: IntoIterator<Item = K>,
     {
-        let owned_keys: Vec<K> = keys.into_iter().collect();
-        let key_slices = Self::key_slices(&owned_keys);
-        self.create_pinnable_batch(ptr::null_mut(), &key_slices, sorted_input, readopts)
+        with_owned_key_slices(keys, |keys| {
+            self.create_pinnable_batch(ptr::null_mut(), keys, sorted_input, readopts)
+        })
     }
 
     /// Returns one owner for all pinned results from one column family.
@@ -2747,9 +2717,9 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]>,
         I: IntoIterator<Item = K>,
     {
-        let owned_keys: Vec<K> = keys.into_iter().collect();
-        let key_slices = Self::key_slices(&owned_keys);
-        self.create_pinnable_batch(cf.inner(), &key_slices, sorted_input, readopts)
+        with_owned_key_slices(keys, |keys| {
+            self.create_pinnable_batch(cf.inner(), keys, sorted_input, readopts)
+        })
     }
 
     /// Return the values associated with the given keys and column families.
@@ -2844,25 +2814,17 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]> + 'a + ?Sized,
         I: IntoIterator<Item = &'a K>,
     {
-        let key_slices: Vec<_> = keys
-            .into_iter()
-            .map(|k| {
-                let k = k.as_ref();
-                ffi::rocksdb_slice_t {
-                    data: k.as_ptr() as *const c_char,
-                    size: k.len(),
-                }
-            })
-            .collect();
-        self.batched_multi_get_pinned_inner(cf.inner(), &key_slices, sorted_input, readopts)
+        with_key_slices(keys.into_iter().map(AsRef::as_ref), |keys| {
+            self.batched_multi_get_pinned_inner(cf.inner(), keys, sorted_input, readopts)
+        })
     }
 
     /// Return the values associated with the given keys and the specified column family
     /// using an optimized slice-based API.
     ///
-    /// This method uses RocksDB's optimized `rocksdb_batched_multi_get_cf_slice` C API,
-    /// which takes a `rocksdb_slice_t` array directly. This eliminates the internal
-    /// overhead of converting keys from separate pointer+size arrays to Slice objects.
+    /// The keys reach RocksDB as one array of slices, with no conversion from separate
+    /// pointer and size arrays. It reads exactly as
+    /// [`batched_multi_get_cf_opt`](#method.batched_multi_get_cf_opt) does.
     ///
     /// # Arguments
     ///
@@ -2945,47 +2907,23 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         K: AsRef<[u8]> + 'a + ?Sized,
         I: IntoIterator<Item = &'a K>,
     {
-        // Convert keys to rocksdb_slice_t array
-        let slices: Vec<ffi::rocksdb_slice_t> = keys
-            .into_iter()
-            .map(|k| {
-                let k = k.as_ref();
-                ffi::rocksdb_slice_t {
-                    data: k.as_ptr() as *const c_char,
-                    size: k.len(),
-                }
-            })
-            .collect();
-
-        self.batched_multi_get_pinned_inner(cf.inner(), &slices, sorted_input, readopts)
+        self.batched_multi_get_cf_opt(cf, keys, sorted_input, readopts)
     }
 
-    fn key_slices<K: AsRef<[u8]>>(keys: &[K]) -> Vec<ffi::rocksdb_slice_t> {
-        keys.iter()
-            .map(|key| {
-                let key = key.as_ref();
-                ffi::rocksdb_slice_t {
-                    data: key.as_ptr() as *const c_char,
-                    size: key.len(),
-                }
-            })
-            .collect()
-    }
-
+    /// `cf` may be null, which selects the default column family.
     fn batched_multi_get_pinned_owned<'a, K: AsRef<[u8]>>(
         &'a self,
-        keys: &[K],
+        cf: *mut ffi::rocksdb_column_family_handle_t,
+        keys: impl IntoIterator<Item = K>,
         sorted_input: bool,
         readopts: &ReadOptions,
     ) -> Vec<Result<Option<DBPinnableSlice<'a>>, Error>> {
-        let key_slices = Self::key_slices(keys);
-        if key_slices.is_empty() {
-            return Vec::new();
-        }
-        let default_cf = OwnedColumnFamilyHandle::default_for(self.inner.inner());
-        self.batched_multi_get_pinned_inner(default_cf.inner, &key_slices, sorted_input, readopts)
+        with_owned_key_slices(keys, |keys| {
+            self.batched_multi_get_pinned_inner(cf, keys, sorted_input, readopts)
+        })
     }
 
+    /// `cf` may be null, which selects the default column family.
     fn create_pinnable_batch<'a>(
         &'a self,
         cf: *mut ffi::rocksdb_column_family_handle_t,
@@ -2993,28 +2931,24 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         sorted_input: bool,
         readopts: &ReadOptions,
     ) -> Result<DBPinnableBatch<'a>, Error> {
-        let batch = unsafe {
-            ffi_try!(ffi::rust_rocksdb_batched_multi_get_pinned(
-                self.inner.inner(),
-                readopts.inner,
-                cf,
-                keys.len(),
-                keys.as_ptr(),
-                c_uchar::from(sorted_input),
-            ))
-        };
-        if batch.is_null() {
-            // `ffi_try!` only returns early when the extension set `errptr`.
-            // A null batch with no error means the extension could not even
-            // allocate the message, so report it instead of unwrapping.
-            return Err(Error::new(
-                "rust_rocksdb_batched_multi_get_pinned returned no batch".to_owned(),
-            ));
-        }
-        // SAFETY: The extension returns a uniquely owned batch.
-        Ok(unsafe { DBPinnableBatch::from_c(batch) })
+        pinnable_batch(
+            keys.len(),
+            "rust_rocksdb_batched_multi_get_pinned",
+            |err| unsafe {
+                ffi::rust_rocksdb_batched_multi_get_pinned(
+                    self.inner.inner(),
+                    readopts.inner,
+                    cf,
+                    keys.len(),
+                    keys.as_ptr(),
+                    c_uchar::from(sorted_input),
+                    err,
+                )
+            },
+        )
     }
 
+    /// `cf` may be null, which selects the default column family.
     fn batched_multi_get_pinned_inner<'a>(
         &'a self,
         cf: *mut ffi::rocksdb_column_family_handle_t,
@@ -3022,72 +2956,22 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
         sorted_input: bool,
         readopts: &ReadOptions,
     ) -> Vec<Result<Option<DBPinnableSlice<'a>>, Error>> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        let output = match self.execute_batched_multi_get(cf, keys, sorted_input, readopts) {
-            Ok(output) => output,
-            Err(error) => {
-                let message = error.to_string();
-                return (0..keys.len())
-                    .map(|_| Err(Error::new(message.clone())))
-                    .collect();
-            }
-        };
-        output
-            .values
-            .into_iter()
-            .zip(output.errors)
-            .map(|(value, error)| unsafe { Self::convert_pinned_result(value, error) })
-            .collect()
-    }
-
-    fn execute_batched_multi_get(
-        &self,
-        cf: *mut ffi::rocksdb_column_family_handle_t,
-        keys: &[ffi::rocksdb_slice_t],
-        sorted_input: bool,
-        readopts: &ReadOptions,
-    ) -> Result<PinnedMultiGetOutput, Error> {
-        let mut pinned_values = vec![ptr::null_mut(); keys.len()];
-        let mut errors = vec![ptr::null_mut(); keys.len()];
-        unsafe {
-            ffi_try!(ffi::rust_rocksdb_batched_multi_get_cf_slice_safe(
-                self.inner.inner(),
-                readopts.inner,
-                cf,
-                keys.len(),
-                keys.as_ptr(),
-                pinned_values.as_mut_ptr(),
-                errors.as_mut_ptr(),
-                c_uchar::from(sorted_input),
-            ));
-        }
-        Ok(PinnedMultiGetOutput {
-            values: pinned_values,
-            errors,
-        })
-    }
-
-    /// Converts one result returned by `rocksdb_batched_multi_get_cf_slice`.
-    ///
-    /// # Safety
-    ///
-    /// `value` must be null or an owned pinnable slice. `error` must be null or
-    /// an owned RocksDB error string.
-    unsafe fn convert_pinned_result<'a>(
-        value: *mut ffi::rocksdb_pinnableslice_t,
-        error: *mut c_char,
-    ) -> Result<Option<DBPinnableSlice<'a>>, Error> {
-        if error.is_null() {
-            return Ok((!value.is_null()).then(|| unsafe { DBPinnableSlice::from_c(value) }));
-        }
-        if !value.is_null() {
-            unsafe {
-                ffi::rocksdb_pinnableslice_destroy(value);
-            }
-        }
-        Err(convert_rocksdb_error(error))
+        pinned_values(
+            keys.len(),
+            "rust_rocksdb_batched_multi_get_pinned_values",
+            |results, err| unsafe {
+                ffi::rust_rocksdb_batched_multi_get_pinned_values(
+                    self.inner.inner(),
+                    readopts.inner,
+                    cf,
+                    keys.len(),
+                    keys.as_ptr(),
+                    c_uchar::from(sorted_input),
+                    results,
+                    err,
+                )
+            },
+        )
     }
 
     /// Returns `false` if the given key definitely doesn't exist in the database, otherwise returns

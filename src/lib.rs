@@ -89,6 +89,8 @@
 #[macro_use]
 mod ffi_util;
 
+mod batched_multi_get;
+
 pub mod backup;
 mod cache;
 pub mod checkpoint;
@@ -155,12 +157,13 @@ pub use crate::{
         DBWALIterator, Direction, IteratorMode,
     },
     db_options::{
-        BlockBasedIndexType, BlockBasedOptions, BlockBasedPinningTier, BottommostLevelCompaction,
-        ChecksumType, CompactOptions, CuckooTableOptions, DBCompactionPri, DBCompactionStyle,
-        DBCompressionType, DBPath, DBRecoveryMode, DataBlockIndexType, FifoCompactOptions,
-        FlushOptions, FlushWalOptions, ImportColumnFamilyOptions, IndexBlockSearchType, InfoLogger,
-        IngestExternalFileOptions, KeyEncodingType, LogLevel, LruCacheOptions, MemtableFactory,
-        Options, PlainTableFactoryOptions, PrepopulateBlobCache, RateLimiterMode, ReadOptions,
+        BlockBasedIndexMode, BlockBasedIndexType, BlockBasedOptions, BlockBasedPinningTier,
+        BottommostLevelCompaction, ChecksumType, CompactOptions, CuckooTableOptions,
+        DBCompactionPri, DBCompactionStyle, DBCompressionType, DBPath, DBRecoveryMode,
+        DataBlockIndexType, FifoCompactOptions, FlushOptions, FlushWalOptions,
+        ImportColumnFamilyOptions, IndexBlockSearchType, InfoLogger, IngestExternalFileOptions,
+        KeyEncodingType, LogLevel, LruCacheOptions, MemtableFactory, Options,
+        PlainTableFactoryOptions, PrepopulateBlobCache, RateLimiterMode, ReadIndex, ReadOptions,
         ReadTier, SizeApproximationFlags, SizeApproximationOptions, UniversalCompactOptions,
         UniversalCompactionStopStyle, WaitForCompactOptions, WriteOptions,
     },

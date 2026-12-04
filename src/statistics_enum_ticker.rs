@@ -272,5 +272,7 @@ iterable_named_enum! {
         BlobDbLazyReadBytes("rocksdb.blobdb.lazy.read.bytes"),
         BlobDbLazyPartialReadCount("rocksdb.blobdb.lazy.partial.read.count"),
         BlobDbLazyPartialBytesSaved("rocksdb.blobdb.lazy.partial.bytes.saved"),
+        RemoteCompactInputBlobFileCount("rocksdb.remote.compact.input.blob.file.count"),
+        RemoteCompactBlobResultDeclinedCount("rocksdb.remote.compact.blob.result.declined.count"),
     }
 }

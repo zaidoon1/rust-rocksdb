@@ -1860,7 +1860,7 @@ fn test_db_version() {
         .expect("can read the LOG file");
 
     // Make sure to update this test when upgrading to a new version!
-    assert!(settings.contains("RocksDB version: 11.12.0"));
+    assert!(settings.contains("RocksDB version: 11.14.0"));
 }
 
 #[test]
@@ -1955,4 +1955,56 @@ fn test_enable_and_disable_file_deletions() {
 
         let _ = DB::destroy(&Options::default(), &path);
     }
+}
+
+/// File names in the default column family, sorted.
+fn live_file_names(db: &DB) -> Vec<String> {
+    let mut names: Vec<String> = db
+        .live_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// Upstream: with `skip_missing_blob_files` the selected files are rewritten,
+/// bottommost ones included even when `bottommost_level_compaction` is `Skip`
+/// (`MissingBlobRepairDisablesTrivialMovesPerCall` in db_compaction_test.cc).
+/// Without it, a bottommost-only DB under `Skip` is left alone. That difference
+/// is what shows the option reaches `CompactRange`.
+#[test]
+fn skip_missing_blob_files_rewrites_bottommost_files() {
+    let path = DBPath::new("_rust_rocksdb_skip_missing_blob_files");
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.set_disable_auto_compactions(true);
+    let db = DB::open(&opts, &path).unwrap();
+    db.put(b"a", b"value-a").unwrap();
+    db.flush().unwrap();
+
+    let mut plain = CompactOptions::default();
+    plain.set_bottommost_level_compaction(BottommostLevelCompaction::Skip);
+    assert!(!plain.get_skip_missing_blob_files());
+    // Move the flushed file down so the DB holds only a bottommost file.
+    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &plain);
+    let settled = live_file_names(&db);
+    assert_eq!(settled.len(), 1);
+    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &plain);
+    assert_eq!(
+        live_file_names(&db),
+        settled,
+        "Skip should leave a bottommost file alone"
+    );
+
+    let mut repair = CompactOptions::default();
+    repair.set_bottommost_level_compaction(BottommostLevelCompaction::Skip);
+    repair.set_skip_missing_blob_files(true);
+    assert!(repair.get_skip_missing_blob_files());
+    db.compact_range_opt(None::<&[u8]>, None::<&[u8]>, &repair);
+    let repaired = live_file_names(&db);
+    assert_eq!(repaired.len(), 1);
+    assert_ne!(repaired, settled, "the repair should rewrite the file");
+    assert_eq!(db.get(b"a").unwrap(), Some(b"value-a".to_vec()));
 }

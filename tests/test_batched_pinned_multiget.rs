@@ -515,51 +515,54 @@ fn transaction_db_batch_owned_multiget_reads_the_right_column_family_and_snapsho
     assert_eq!(batch_values(batch), vec![Some(b"after".to_vec())]);
 }
 
-/// Under WritePrepared, `prepare` writes the transaction's data into the DB
-/// before it commits, and only `TransactionDB::MultiGet` knows to hide it. Both
-/// batched APIs have to reach that override rather than the base DB's.
+/// Under WritePrepared and WriteUnprepared, `prepare` writes the transaction's
+/// data into the DB before it commits, and only `TransactionDB::MultiGet`
+/// knows to hide it. Both batched APIs have to reach that override rather than
+/// the base DB's.
 #[test]
-fn write_prepared_batched_reads_hide_prepared_writes() {
-    let path = DBPath::new("_rust_rocksdb_txn_db_batched_write_prepared");
-    let mut options = Options::default();
-    options.create_if_missing(true);
-    let mut txn_db_opts = TransactionDBOptions::default();
-    txn_db_opts.set_write_policy(TxnDBWritePolicy::WritePrepared);
-    let db: TransactionDB = TransactionDB::open(&options, &txn_db_opts, &path).unwrap();
-    db.put(b"k", b"committed").unwrap();
+fn write_prepared_and_unprepared_batched_reads_hide_prepared_writes() {
+    for policy in [
+        TxnDBWritePolicy::WritePrepared,
+        TxnDBWritePolicy::WriteUnprepared,
+    ] {
+        let path = DBPath::new(&format!("_rust_rocksdb_txn_db_batched_prepared_{policy:?}"));
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db: TransactionDB = open_txn_db(&path, policy, &options);
+        db.put(b"k", b"committed").unwrap();
 
-    let txn = db.transaction();
-    txn.set_name(b"prepared").unwrap();
-    txn.put(b"k", b"prepared").unwrap();
-    txn.put(b"new", b"prepared").unwrap();
-    txn.prepare().unwrap();
+        let txn = db.transaction();
+        txn.set_name(b"prepared").unwrap();
+        txn.put(b"k", b"prepared").unwrap();
+        txn.put(b"new", b"prepared").unwrap();
+        txn.prepare().unwrap();
 
-    let keys = [b"k".as_slice(), b"new"];
-    let expected_before = vec![Some(b"committed".to_vec()), None];
-    assert_eq!(
-        copied_values(db.batched_multi_get_pinned(keys, false)),
-        expected_before
-    );
-    let batch = db.batched_multi_get_pinned_batch(keys, false).unwrap();
-    let values: Vec<_> = batch
-        .iter()
-        .map(|result| result.unwrap().map(<[u8]>::to_vec))
-        .collect();
-    assert_eq!(values, expected_before);
-    drop(batch);
+        let keys = [b"k".as_slice(), b"new"];
+        let expected_before = vec![Some(b"committed".to_vec()), None];
+        assert_eq!(
+            copied_values(db.batched_multi_get_pinned(keys, false)),
+            expected_before,
+            "per-key results before commit under {policy:?}"
+        );
+        assert_eq!(
+            batch_values(&db.batched_multi_get_pinned_batch(keys, false).unwrap()),
+            expected_before,
+            "batch-owned results before commit under {policy:?}"
+        );
 
-    txn.commit().unwrap();
-    let expected_after = vec![Some(b"prepared".to_vec()), Some(b"prepared".to_vec())];
-    assert_eq!(
-        copied_values(db.batched_multi_get_pinned(keys, false)),
-        expected_after
-    );
-    let batch = db.batched_multi_get_pinned_batch(keys, false).unwrap();
-    let values: Vec<_> = batch
-        .iter()
-        .map(|result| result.unwrap().map(<[u8]>::to_vec))
-        .collect();
-    assert_eq!(values, expected_after);
+        txn.commit().unwrap();
+        let expected_after = vec![Some(b"prepared".to_vec()), Some(b"prepared".to_vec())];
+        assert_eq!(
+            copied_values(db.batched_multi_get_pinned(keys, false)),
+            expected_after,
+            "per-key results after commit under {policy:?}"
+        );
+        assert_eq!(
+            batch_values(&db.batched_multi_get_pinned_batch(keys, false).unwrap()),
+            expected_after,
+            "batch-owned results after commit under {policy:?}"
+        );
+    }
 }
 
 /// Keys passed in descending order, each with a 10-byte value.
@@ -866,7 +869,9 @@ fn reads_during_commit(
 }
 
 #[test]
-fn transaction_db_batched_reads_see_one_point_in_time_under_every_write_policy() {
+fn transaction_db_batched_reads_see_one_point_in_time_only_as_documented() {
+    // What `TransactionDB::batched_multi_get_pinned` documents for a write
+    // that commits during the call.
     for policy in ALL_WRITE_POLICIES {
         let path = DBPath::new(&format!(
             "_rust_rocksdb_txn_db_batched_point_in_time_{policy:?}"
@@ -875,13 +880,14 @@ fn transaction_db_batched_reads_see_one_point_in_time_under_every_write_policy()
         // `property_int_value` is on the multi-threaded TransactionDB.
         let db = open_mid_read_db::<MultiThreaded>(&path, policy, &handshake);
 
-        // db.h promises MultiGet "a consistent Get of many keys ... without
-        // the need for an explicit snapshot": `b` as it was when the call
-        // started, not the value committed while `a` was being read.
+        // `b` as it was when the call started, not the value committed while
+        // `a` was being read.
         let one_point = vec![Some(b"base+op".to_vec()), Some(b"old".to_vec())];
         // What reading each key at its own latest sequence number gives.
         let key_by_key = vec![Some(b"base+op".to_vec()), Some(b"new".to_vec())];
-        let without_snapshot = if db.batched_multi_get_is_point_in_time() {
+        // WriteCommitted's MultiGet reads at one sequence number. The other
+        // two policies' MultiGet runs one Get per key.
+        let without_snapshot = if policy == TxnDBWritePolicy::WriteCommitted {
             &one_point
         } else {
             &key_by_key
@@ -896,7 +902,7 @@ fn transaction_db_batched_reads_see_one_point_in_time_under_every_write_policy()
             "batch-owned results under {policy:?}"
         );
 
-        // With a snapshot from the caller, every build reads at one point.
+        // With a snapshot from the caller, every policy reads at one point.
         let [per_key, batch] = reads_during_commit(&handshake, &db, true);
         assert_eq!(
             per_key, one_point,
@@ -911,61 +917,6 @@ fn transaction_db_batched_reads_see_one_point_in_time_under_every_write_policy()
             Some(b"new".to_vec()),
             "the write did commit"
         );
-    }
-}
-
-/// How many snapshots `db` holds while `read` is inside the merge of `a`.
-fn snapshots_mid_read(
-    handshake: &MidRead,
-    db: &TransactionDB<MultiThreaded>,
-    read: impl FnOnce(),
-) -> u64 {
-    let mut held = None;
-    handshake.during_read(
-        || held = db.property_int_value("rocksdb.num-snapshots").unwrap(),
-        read,
-    );
-    held.expect("rocksdb.num-snapshots is an integer property")
-}
-
-#[test]
-fn transaction_db_batched_reads_hold_a_snapshot_only_for_two_keys_or_more() {
-    // One key is read at one point in time anyway, and under WritePrepared
-    // taking a snapshot locks the DB mutex.
-    for policy in ALL_WRITE_POLICIES {
-        let path = DBPath::new(&format!(
-            "_rust_rocksdb_txn_db_batched_snapshot_per_size_{policy:?}"
-        ));
-        let handshake = MidRead::default();
-        // `property_int_value` is on the multi-threaded TransactionDB.
-        let db = open_mid_read_db::<MultiThreaded>(&path, policy, &handshake);
-        db.put(b"b", b"vb").unwrap();
-        for keys in [&[b"a".as_slice()][..], &[b"a".as_slice(), b"b"]] {
-            // A system RocksDB takes none; see `batched_multi_get_is_point_in_time`.
-            let expected = u64::from(
-                policy != TxnDBWritePolicy::WriteCommitted
-                    && keys.len() > 1
-                    && db.batched_multi_get_is_point_in_time(),
-            );
-            let per_key = snapshots_mid_read(&handshake, &db, || {
-                copied_values(db.batched_multi_get_pinned(keys, true));
-            });
-            assert_eq!(
-                per_key,
-                expected,
-                "per-key read of {} keys under {policy:?}",
-                keys.len()
-            );
-            let batch = snapshots_mid_read(&handshake, &db, || {
-                db.batched_multi_get_pinned_batch(keys, true).unwrap();
-            });
-            assert_eq!(
-                batch,
-                expected,
-                "batch read of {} keys under {policy:?}",
-                keys.len()
-            );
-        }
     }
 }
 
@@ -994,8 +945,8 @@ fn batch_values(batch: &DBPinnableBatch<'_>) -> Vec<Option<Vec<u8>>> {
 
 #[test]
 fn transaction_db_batched_reads_keep_an_explicit_snapshot_under_every_write_policy() {
-    // The snapshot these reads take for themselves must not replace one the
-    // caller set.
+    // The shims hand the caller's snapshot to each policy's MultiGet, for a
+    // write made before the read starts.
     for policy in ALL_WRITE_POLICIES {
         let path = DBPath::new(&format!("_rust_rocksdb_txn_db_batched_explicit_{policy:?}"));
         let mut options = Options::default();
@@ -1021,33 +972,6 @@ fn transaction_db_batched_reads_keep_an_explicit_snapshot_under_every_write_poli
             expected,
             "batch-owned results under {policy:?}"
         );
-    }
-}
-
-#[test]
-fn transaction_db_batched_reads_release_the_snapshot_they_take() {
-    for policy in ALL_WRITE_POLICIES {
-        let path = DBPath::new(&format!("_rust_rocksdb_txn_db_batched_release_{policy:?}"));
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        // `property_int_value` is on the multi-threaded TransactionDB.
-        let db = open_txn_db::<MultiThreaded>(&path, policy, &options);
-        db.put(b"k", b"v").unwrap();
-        let snapshots = || db.property_int_value("rocksdb.num-snapshots").unwrap();
-        assert_eq!(snapshots(), Some(0));
-
-        for _ in 0..3 {
-            let values = db.batched_multi_get_pinned([b"k".as_slice(), b"missing"], false);
-            // A pinned value holds the memtable it points into, not a
-            // snapshot, so none is left even while the values live.
-            assert_eq!(snapshots(), Some(0), "per-key read under {policy:?}");
-            assert_eq!(copied_values(values), vec![Some(b"v".to_vec()), None]);
-            let batch = db
-                .batched_multi_get_pinned_batch([b"k".as_slice(), b"missing"], false)
-                .unwrap();
-            assert_eq!(snapshots(), Some(0), "batch read under {policy:?}");
-            assert_eq!(batch_values(&batch), vec![Some(b"v".to_vec()), None]);
-        }
     }
 }
 

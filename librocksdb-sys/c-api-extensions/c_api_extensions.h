@@ -61,22 +61,9 @@ extern ROCKSDB_LIBRARY_API void rust_rocksdb_resume(rocksdb_t*, char**);
  * `*_batched_multi_get_cf_slice`, which can leak if MultiGet throws. A null
  * `column_family` selects the default column family.
  *
- * `snapshot_if_unset`: when non-zero, `options` has no snapshot and there are
- * two keys or more, the read holds one snapshot for the whole call. Pass it
- * for WritePrepared and WriteUnprepared TransactionDBs, whose MultiGet
- * otherwise reads each key at its own sequence number. System builds ignore
- * it, which `rust_rocksdb_batched_multi_get_snapshot_if_unset_supported`
- * reports.
- *
  * The TransactionDB functions need RocksDB 11.14 in system builds. Against
  * older headers they compile and set `*errptr`.
  * ------------------------------------------------------------------------- */
-
-/* 1 if the TransactionDB functions below honour `snapshot_if_unset`, 0 in
-   system builds, which reach MultiGet only through the C API and so cannot
-   give it a snapshot without changing the caller's options. */
-extern ROCKSDB_LIBRARY_API unsigned char
-rust_rocksdb_batched_multi_get_snapshot_if_unset_supported(void);
 
 /* One owner for all of a read's values, so Rust can borrow every result
    without a wrapper allocation per key. */
@@ -100,8 +87,7 @@ extern ROCKSDB_LIBRARY_API rust_rocksdb_pinnable_batch_t*
 rust_rocksdb_transactiondb_batched_multi_get_pinned(
     rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
-    const rocksdb_slice_t* keys, unsigned char sorted_input,
-    unsigned char snapshot_if_unset, char** errptr);
+    const rocksdb_slice_t* keys, unsigned char sorted_input, char** errptr);
 extern ROCKSDB_LIBRARY_API size_t rust_rocksdb_pinnable_batch_len(
     const rust_rocksdb_pinnable_batch_t* batch);
 /* `value` and `error` are borrowed from `batch` and dangle once it is
@@ -143,8 +129,7 @@ rust_rocksdb_transactiondb_batched_multi_get_pinned_values(
     rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys, unsigned char sorted_input,
-    unsigned char snapshot_if_unset, rust_rocksdb_pinned_result_t* results,
-    char** errptr);
+    rust_rocksdb_pinned_result_t* results, char** errptr);
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_pinned_value_destroy(
     rust_rocksdb_pinned_value_t* value);
 

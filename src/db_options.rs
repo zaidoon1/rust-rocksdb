@@ -8914,8 +8914,10 @@ impl ReadOptions {
     ///
     /// Note: this option currently only applies to 1) large values stored in blob files using
     /// BlobDB and 2) multi-column-family iterators (CoalescingIterator and
-    /// AttributeGroupIterator). Otherwise, it has no effect. Also note that [`DBIterator`] never
-    /// prepares values, so is incompatible with this option.
+    /// AttributeGroupIterator). Otherwise, it has no effect.
+    ///
+    /// [`DBIterator`] never prepares values, so with this option set it returns values
+    /// stored in blob files as empty slices, with no error. Use a raw iterator instead.
     ///
     /// Default: false
     ///

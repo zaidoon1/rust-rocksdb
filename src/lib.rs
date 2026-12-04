@@ -89,6 +89,8 @@
 #[macro_use]
 mod ffi_util;
 
+mod batched_multi_get;
+
 pub mod backup;
 mod cache;
 pub mod checkpoint;

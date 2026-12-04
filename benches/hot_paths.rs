@@ -1,7 +1,8 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rust_rocksdb::{
     ColumnFamilyDescriptor, DB, Error, GetIntoBufferResult, IteratorMode, Options, PerfContext,
-    PerfMetric, WriteBatch, properties, with_thread_local,
+    PerfMetric, TransactionDB, TransactionDBOptions, TxnDBWritePolicy, WriteBatch, properties,
+    with_thread_local,
 };
 use std::{hint::black_box, io::IoSlice, ops::ControlFlow};
 use tempfile::TempDir;
@@ -168,7 +169,9 @@ fn multiget(c: &mut Criterion) {
                 b.iter(|| {
                     let bytes = fixture
                         .db
-                        .multi_get_pinned(black_box(keys.iter().copied()))
+                        // Sorted like `batch_owned_pinned` below, so the two
+                        // differ only in who owns the values.
+                        .batched_multi_get_pinned(black_box(keys.iter().copied()), true)
                         .into_iter()
                         .map(|result| result.unwrap().map_or(0, |value| value.len()))
                         .sum::<usize>();
@@ -183,11 +186,118 @@ fn multiget(c: &mut Criterion) {
                 b.iter(|| {
                     let batch = fixture
                         .db
-                        .batched_multi_get_pinned_batch(black_box(keys.iter().copied()), false)
+                        // `Fixture` generates its keys in order.
+                        .batched_multi_get_pinned_batch(black_box(keys.iter().copied()), true)
                         .unwrap();
                     let bytes = batch
                         .iter()
                         .map(|result| result.unwrap().map_or(0, <[u8]>::len))
+                        .sum::<usize>();
+                    black_box(bytes)
+                })
+            },
+        );
+    }
+    group.finish();
+}
+
+/// Opens a TransactionDB under `policy` holding `Fixture`'s keys and values,
+/// flushed to one SST and read once so the blocks are cached, as `Fixture`
+/// does for `DB`.
+fn transaction_db_fixture(policy: TxnDBWritePolicy) -> (TempDir, TransactionDB, Vec<Vec<u8>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    let mut txn_db_options = TransactionDBOptions::default();
+    txn_db_options.set_write_policy(policy);
+    let db: TransactionDB = TransactionDB::open_cf_descriptors(
+        &options,
+        &txn_db_options,
+        dir.path(),
+        [ColumnFamilyDescriptor::new("default", Options::default())],
+    )
+    .unwrap();
+    let keys: Vec<Vec<u8>> = (0..ENTRY_COUNT)
+        .map(|index| format!("key-{index:08}").into_bytes())
+        .collect();
+    for (index, key) in keys.iter().enumerate() {
+        db.put(key, vec![(index % 251) as u8; VALUE_SIZE]).unwrap();
+    }
+    db.flush().unwrap();
+    for key in &keys {
+        black_box(db.get_pinned(key).unwrap());
+    }
+    (dir, db, keys)
+}
+
+/// The TransactionDB batched reads under the default `WriteCommitted` policy:
+/// one owner per value through the default column family handle cached at
+/// open, the same with an explicit column family handle, and one owner for
+/// the whole batch. The `write_prepared_` arms repeat the first and last
+/// under `WritePrepared`, where each call of two keys or more also takes and
+/// releases a snapshot.
+fn transaction_db_multiget(c: &mut Criterion) {
+    let (_dir, db, keys) = transaction_db_fixture(TxnDBWritePolicy::WriteCommitted);
+    let (_wp_dir, wp_db, _) = transaction_db_fixture(TxnDBWritePolicy::WritePrepared);
+    let cf = db.cf_handle("default").unwrap();
+    let keys: Vec<&[u8]> = keys[..MULTIGET_SIZE].iter().map(Vec::as_slice).collect();
+
+    let mut group = c.benchmark_group("txn_multiget");
+    for batch_size in [1, 4, MULTIGET_SIZE] {
+        let keys = &keys[..batch_size];
+        group.throughput(Throughput::Elements(batch_size as u64));
+        group.bench_with_input(
+            BenchmarkId::new("pinned_default_cf", batch_size),
+            keys,
+            |b, keys| {
+                b.iter(|| {
+                    let bytes = db
+                        .batched_multi_get_pinned(black_box(keys.iter().copied()), true)
+                        .into_iter()
+                        .map(|result| result.unwrap().map_or(0, |value| value.len()))
+                        .sum::<usize>();
+                    black_box(bytes)
+                })
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("pinned_cf", batch_size),
+            keys,
+            |b, keys| {
+                b.iter(|| {
+                    let bytes = db
+                        .batched_multi_get_pinned_cf(&cf, black_box(keys.iter().copied()), true)
+                        .into_iter()
+                        .map(|result| result.unwrap().map_or(0, |value| value.len()))
+                        .sum::<usize>();
+                    black_box(bytes)
+                })
+            },
+        );
+        for (name, db) in [("batch_owned", &db), ("write_prepared_batch_owned", &wp_db)] {
+            group.bench_with_input(BenchmarkId::new(name, batch_size), keys, |b, keys| {
+                b.iter(|| {
+                    let batch = db
+                        .batched_multi_get_pinned_batch(black_box(keys.iter().copied()), true)
+                        .unwrap();
+                    let bytes = batch
+                        .iter()
+                        .map(|result| result.unwrap().map_or(0, <[u8]>::len))
+                        .sum::<usize>();
+                    black_box(bytes)
+                })
+            });
+        }
+        group.bench_with_input(
+            BenchmarkId::new("write_prepared_pinned_default_cf", batch_size),
+            keys,
+            |b, keys| {
+                b.iter(|| {
+                    let bytes = wp_db
+                        .batched_multi_get_pinned(black_box(keys.iter().copied()), true)
+                        .into_iter()
+                        .map(|result| result.unwrap().map_or(0, |value| value.len()))
                         .sum::<usize>();
                     black_box(bytes)
                 })
@@ -404,6 +514,7 @@ criterion_group!(
     point_reads,
     snapshot_reads,
     multiget,
+    transaction_db_multiget,
     perf_context,
     property_reads,
     multi_cf_iterator_creation,

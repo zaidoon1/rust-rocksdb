@@ -19,6 +19,24 @@
     overrides that per read. `TableProperties::standard_index_is_stub` is
     true for files written in `BlockBasedIndexMode::CustomOnly`. Upstream
     marks all three experimental. Both enums derive `Hash`.
+  - `TransactionDB` gets the batched pinned reads `DB` has:
+    `batched_multi_get_pinned`, which returns one `DBPinnableSlice` per key,
+    and `batched_multi_get_pinned_batch`, which keeps every value in one
+    `DBPinnableBatch` and so, with the bundled RocksDB, skips a native
+    allocation and free per found key. Each comes with `_opt`, `_cf` and
+    `_cf_opt` variants. A call is one native `MultiGet`, with results in input
+    order, and reads every key at one point in time. Under
+    `TxnDBWritePolicy::WritePrepared` and `WriteUnprepared`, RocksDB's
+    `MultiGet` reads each key at its own sequence number, so a call of two
+    keys or more without a `ReadOptions::set_snapshot` snapshot holds one of
+    its own for the read. Prepared but uncommitted writes stay hidden. Those
+    two policies read key by key, so they ignore `sorted_input` and
+    `ReadOptions::set_value_size_soft_limit` and don't count the call in the
+    `NumberMultiget*` tickers. A C++ exception from RocksDB comes back as an
+    error. Linked to a RocksDB installed on the system instead of the bundled
+    one, the reads cannot take a snapshot of their own, so set one under those
+    two policies; `TransactionDB::batched_multi_get_is_point_in_time` says
+    which applies.
   - `IngestExternalFileOptions::set_reject_too_old_file` and
     `ImportColumnFamilyOptions::set_reject_too_old_file` refuse files whose
     data is already older than `periodic_compaction_seconds`, or `ttl` under
@@ -108,8 +126,33 @@ These upstream changes are visible through this crate's API:
 - perf: perf context counter updates cost about 60% less at
   `PerfStatsLevel::EnableCount`.
 
+### Fixes
+
+- fix: `DB::batched_multi_get_pinned`, `batched_multi_get_cf`,
+  `batched_multi_get_cf_slice`, `multi_get_pinned` and their variants no
+  longer go through upstream's `rocksdb_batched_multi_get_cf_slice`, which
+  holds the values in `new[]` arrays and doesn't catch. A C++ exception
+  during the read leaked those arrays and kept the block cache entries their
+  values pinned, and an error message it failed to allocate came back as
+  `Ok(None)`. Vendored builds now read through RocksDB's C++ `MultiGet` and
+  own every value until the call returns. System builds still use the C
+  function.
+
 ### Performance
 
+- perf: the batched pinned reads of `DB` and `TransactionDB` keep the key
+  slices and per-key results of up to 32 keys, RocksDB's own MultiGet batch,
+  on the stack, so the returned `Vec` is the only heap allocation Rust makes
+  for them. Keys taken by value are held there too unless 32 of them would
+  take more than 1 KiB. With the bundled RocksDB, the values and statuses
+  RocksDB reads into are on the stack as well, up to 32 keys. Each found
+  value's bytes now come back with the read instead of through one more C call
+  per value. Vendored `DB` builds no longer create and free a default column
+  family handle per call, and an empty `batched_multi_get_pinned_batch` no
+  longer calls into RocksDB. On 4,096 cached keys,
+  `DB::batched_multi_get_pinned` takes 11% less time at 1 key and 8% less at 4
+  keys, and `DB::batched_multi_get_pinned_batch` 6% less at 1 key. At 32 keys
+  the difference is within 1%, which is noise.
 - perf: probers built without caller-supplied options (`prefix_prober`,
   `prefix_prober_cf`, `OwnedPrefixProber::new` and `OwnedPrefixProber::new_cf`)
   share one static `ReadOptions` instead of creating and destroying a C++

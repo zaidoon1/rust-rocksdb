@@ -235,8 +235,7 @@ fn transaction_db_fixture(policy: TxnDBWritePolicy) -> (TempDir, TransactionDB, 
 /// one owner per value through the default column family handle cached at
 /// open, the same with an explicit column family handle, and one owner for
 /// the whole batch. The `write_prepared_` arms repeat the first and last
-/// under `WritePrepared`, where each call of two keys or more also takes and
-/// releases a snapshot.
+/// under `WritePrepared`, whose `MultiGet` runs one `Get` per key.
 fn transaction_db_multiget(c: &mut Criterion) {
     let (_dir, db, keys) = transaction_db_fixture(TxnDBWritePolicy::WriteCommitted);
     let (_wp_dir, wp_db, _) = transaction_db_fixture(TxnDBWritePolicy::WritePrepared);

@@ -32,8 +32,7 @@ use crate::{
     DBIteratorWithThreadMode, DBPinnableBatch, DBPinnableSlice, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Direction, Error, FlushOptions, FlushWalOptions, IteratorMode,
     MultiThreaded, Options, ReadOptions, SingleThreaded, SnapshotWithThreadMode, ThreadMode,
-    Transaction, TransactionDBOptions, TransactionOptions, TxnDBWritePolicy,
-    WriteBatchWithTransaction, WriteOptions,
+    Transaction, TransactionDBOptions, TransactionOptions, WriteBatchWithTransaction, WriteOptions,
     batched_multi_get::{pinnable_batch, pinned_values, with_owned_key_slices},
     column_family::UnboundColumnFamily,
     db::{DBAccess, convert_values},
@@ -112,11 +111,6 @@ pub struct TransactionDB<T: ThreadMode = DefaultThreadMode> {
     /// default family only when it was opened by name. Null only if RocksDB
     /// returned no base DB.
     default_cf: *mut ffi::rocksdb_column_family_handle_t,
-    /// Whether the batched reads of two keys or more hold a snapshot of their
-    /// own when the caller set none. True for every write policy but
-    /// `WriteCommitted`, whose MultiGet already reads at one sequence number.
-    /// See [`TransactionDB::batched_multi_get_pinned`].
-    snapshot_if_unset: bool,
     cfs: T,
     path: PathBuf,
     // prepared 2pc transactions.
@@ -383,10 +377,6 @@ impl<T: ThreadMode> TransactionDB<T> {
         Ok(TransactionDB {
             inner: db,
             default_cf: default_column_family_handle(db),
-            snapshot_if_unset: !matches!(
-                txn_db_opts.get_write_policy(),
-                Some(TxnDBWritePolicy::WriteCommitted)
-            ),
             cfs: T::new_cf_map_internal(cf_map),
             path: path.as_ref().to_path_buf(),
             prepared: Mutex::new(prepared),
@@ -809,66 +799,27 @@ impl<T: ThreadMode> TransactionDB<T> {
         convert_values(values, values_sizes, errors)
     }
 
-    /// Whether [`Self::batched_multi_get_pinned`], [`Self::batched_multi_get_pinned_batch`]
-    /// and their variants read every key at one point in time when the read options carry
-    /// no snapshot.
-    ///
-    /// Always true under [`TxnDBWritePolicy::WriteCommitted`]. Under
-    /// [`TxnDBWritePolicy::WritePrepared`] and [`TxnDBWritePolicy::WriteUnprepared`], it is
-    /// true with the bundled RocksDB and false when rust-librocksdb-sys links a RocksDB
-    /// installed on the system (`ROCKSDB_LIB_DIR`, `ROCKSDB_USE_PKG_CONFIG`, or the FreeBSD
-    /// default). The reads then reach RocksDB through its C API, which has no way to add a
-    /// snapshot to the caller's read options, so each key is read at its own sequence
-    /// number. When this is false, set one with [`ReadOptions::set_snapshot`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use rust_rocksdb::{Options, ReadOptions, TransactionDB, TransactionDBOptions};
-    ///
-    /// let dir = tempfile::tempdir().unwrap();
-    /// let mut opts = Options::default();
-    /// opts.create_if_missing(true);
-    /// let db: TransactionDB =
-    ///     TransactionDB::open(&opts, &TransactionDBOptions::default(), dir.path()).unwrap();
-    ///
-    /// // Taking and releasing a snapshot allocates and updates the DB's snapshot
-    /// // list, so take one only when the batch needs it. Under WriteCommitted,
-    /// // as here, it never does.
-    /// let snapshot = (!db.batched_multi_get_is_point_in_time()).then(|| db.snapshot());
-    /// assert!(snapshot.is_none());
-    /// let mut readopts = ReadOptions::default();
-    /// if let Some(snapshot) = &snapshot {
-    ///     readopts.set_snapshot(snapshot);
-    /// }
-    /// let values = db.batched_multi_get_pinned_opt([b"a".as_slice(), b"b"], true, &readopts);
-    /// assert_eq!(values.len(), 2);
-    /// ```
-    pub fn batched_multi_get_is_point_in_time(&self) -> bool {
-        !self.snapshot_if_unset
-            || unsafe { ffi::rust_rocksdb_batched_multi_get_snapshot_if_unset_supported() != 0 }
-    }
-
     /// Returns pinned values for default-column-family keys in one native batch.
     ///
     /// Set `sorted_input` only when keys are sorted according to the column
     /// family's comparator. Results stay in input order, including duplicates.
     ///
-    /// Every key is read at one point in time: the snapshot set with
-    /// [`ReadOptions::set_snapshot`], or else the latest committed data when
-    /// the call starts. Under [`TxnDBWritePolicy::WritePrepared`] and
-    /// [`TxnDBWritePolicy::WriteUnprepared`], RocksDB's `MultiGet` reads each key
-    /// at its own sequence number, so without a snapshot a call of two keys or
-    /// more takes one for the read and releases it before returning. Prepared
-    /// but uncommitted writes stay hidden under every policy. Those two
-    /// policies read key by key, so they also ignore `sorted_input` and
-    /// [`ReadOptions::set_value_size_soft_limit`], and the statistics count the
-    /// call as one `get` per key rather than as a `MultiGet`.
+    /// This is RocksDB's `TransactionDB::MultiGet`, so the write policy decides
+    /// what one call sees. Prepared but uncommitted writes stay hidden under
+    /// every policy. Under [`WriteCommitted`], every key is read at one point
+    /// in time: the snapshot set with [`ReadOptions::set_snapshot`], or else
+    /// the latest committed data when the call starts. Under [`WritePrepared`]
+    /// and [`WriteUnprepared`], RocksDB reads key by key, each at its own
+    /// sequence number unless a snapshot is set, so a write that commits
+    /// during the call can show up for some keys and not others. Set a
+    /// snapshot to read them all at one point. Those two policies also ignore
+    /// `sorted_input` and [`ReadOptions::set_value_size_soft_limit`], and the
+    /// statistics count the call as one `get` per key rather than as a
+    /// `MultiGet`.
     ///
-    /// When rust-librocksdb-sys links a RocksDB installed on the system rather
-    /// than building the bundled one, the call cannot take a snapshot of its
-    /// own, so under those two policies set one to read at one point in time.
-    /// [`Self::batched_multi_get_is_point_in_time`] says which applies.
+    /// [`WriteCommitted`]: crate::TxnDBWritePolicy::WriteCommitted
+    /// [`WritePrepared`]: crate::TxnDBWritePolicy::WritePrepared
+    /// [`WriteUnprepared`]: crate::TxnDBWritePolicy::WriteUnprepared
     ///
     /// # Examples
     ///
@@ -958,7 +909,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     /// avoids the native allocation and free that
     /// [`Self::batched_multi_get_pinned`] makes for each found key; a RocksDB
     /// installed on the system still makes one per found key. The read is the
-    /// same, including its point in time and what each write policy ignores.
+    /// same, including what each write policy sees and ignores.
     ///
     /// # Examples
     ///
@@ -1057,7 +1008,6 @@ impl<T: ThreadMode> TransactionDB<T> {
                         keys.len(),
                         keys.as_ptr(),
                         c_uchar::from(sorted_input),
-                        c_uchar::from(self.snapshot_if_unset),
                         err,
                     )
                 },
@@ -1085,7 +1035,6 @@ impl<T: ThreadMode> TransactionDB<T> {
                         keys.len(),
                         keys.as_ptr(),
                         c_uchar::from(sorted_input),
-                        c_uchar::from(self.snapshot_if_unset),
                         results,
                         err,
                     )

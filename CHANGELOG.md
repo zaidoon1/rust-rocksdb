@@ -25,18 +25,14 @@
     `DBPinnableBatch` and so, with the bundled RocksDB, skips a native
     allocation and free per found key. Each comes with `_opt`, `_cf` and
     `_cf_opt` variants. A call is one native `MultiGet`, with results in input
-    order, and reads every key at one point in time. Under
+    order, and prepared but uncommitted writes stay hidden. Under
     `TxnDBWritePolicy::WritePrepared` and `WriteUnprepared`, RocksDB's
-    `MultiGet` reads each key at its own sequence number, so a call of two
-    keys or more without a `ReadOptions::set_snapshot` snapshot holds one of
-    its own for the read. Prepared but uncommitted writes stay hidden. Those
-    two policies read key by key, so they ignore `sorted_input` and
+    `MultiGet` reads key by key, each at its own sequence number unless
+    `ReadOptions::set_snapshot` sets one, so set a snapshot to read every key
+    at one point in time. Those two policies also ignore `sorted_input` and
     `ReadOptions::set_value_size_soft_limit` and don't count the call in the
     `NumberMultiget*` tickers. A C++ exception from RocksDB comes back as an
-    error. Linked to a RocksDB installed on the system instead of the bundled
-    one, the reads cannot take a snapshot of their own, so set one under those
-    two policies; `TransactionDB::batched_multi_get_is_point_in_time` says
-    which applies.
+    error.
   - `IngestExternalFileOptions::set_reject_too_old_file` and
     `ImportColumnFamilyOptions::set_reject_too_old_file` refuse files whose
     data is already older than `periodic_compaction_seconds`, or `ttl` under

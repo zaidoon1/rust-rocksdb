@@ -12,7 +12,8 @@ use std::{
 /// instead of allocating one wrapper per key. System builds use upstream C API
 /// handles internally to avoid depending on RocksDB's private C++ ABI.
 pub struct DBPinnableBatch<'db> {
-    inner: NonNull<ffi::rust_rocksdb_pinnable_batch_t>,
+    /// `None` for a batch of no keys, which never reaches RocksDB.
+    inner: Option<NonNull<ffi::rust_rocksdb_pinnable_batch_t>>,
     len: usize,
     db: PhantomData<&'db ()>,
 }
@@ -44,6 +45,8 @@ impl<'db> DBPinnableBatch<'db> {
         if index >= self.len() {
             return None;
         }
+        // Only an empty batch has no native owner, and no index is in range.
+        let inner = self.inner?;
 
         let mut value = ptr::null();
         let mut value_len = 0;
@@ -51,7 +54,7 @@ impl<'db> DBPinnableBatch<'db> {
         let mut error_len = 0;
         let state = unsafe {
             ffi::rust_rocksdb_pinnable_batch_get(
-                self.inner.as_ptr(),
+                inner.as_ptr(),
                 index,
                 &raw mut value,
                 &raw mut value_len,
@@ -104,7 +107,16 @@ impl<'db> DBPinnableBatch<'db> {
         let inner = NonNull::new(inner).expect("RocksDB returned a null pinned batch");
         Self {
             len: unsafe { ffi::rust_rocksdb_pinnable_batch_len(inner.as_ptr()) },
-            inner,
+            inner: Some(inner),
+            db: PhantomData,
+        }
+    }
+
+    /// The batch for no keys.
+    pub(crate) fn empty() -> Self {
+        Self {
+            inner: None,
+            len: 0,
             db: PhantomData,
         }
     }
@@ -112,8 +124,10 @@ impl<'db> DBPinnableBatch<'db> {
 
 impl Drop for DBPinnableBatch<'_> {
     fn drop(&mut self) {
-        unsafe {
-            ffi::rust_rocksdb_pinnable_batch_destroy(self.inner.as_ptr());
+        if let Some(inner) = self.inner {
+            unsafe {
+                ffi::rust_rocksdb_pinnable_batch_destroy(inner.as_ptr());
+            }
         }
     }
 }

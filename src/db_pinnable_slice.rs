@@ -24,7 +24,7 @@ use std::slice;
 /// RocksDB to avoid unnecessary memory copies. The struct here wraps the
 /// returned raw pointer and ensures proper finalization work.
 pub struct DBPinnableSlice<'a> {
-    ptr: *mut ffi::rocksdb_pinnableslice_t,
+    owner: Owner,
     // `(data, len)` are resolved once at construction rather than on every
     // deref. `rocksdb_pinnableslice_value` is an out-of-line C function that
     // only reads `rep.data()` / `rep.size()`, so calling it from `deref` meant
@@ -34,6 +34,14 @@ pub struct DBPinnableSlice<'a> {
     data: *const u8,
     len: usize,
     db: PhantomData<&'a DB>,
+}
+
+/// Who allocated the value, which decides how it is released.
+enum Owner {
+    /// A `rocksdb_pinnableslice_t` from the upstream C API.
+    CApi(*mut ffi::rocksdb_pinnableslice_t),
+    /// A value from a `*_batched_multi_get_pinned_values` shim.
+    Shim(*mut ffi::rust_rocksdb_pinned_value_t),
 }
 
 unsafe impl Send for DBPinnableSlice<'_> {}
@@ -65,8 +73,12 @@ impl Deref for DBPinnableSlice<'_> {
 
 impl Drop for DBPinnableSlice<'_> {
     fn drop(&mut self) {
+        // SAFETY: the owner is ours alone and released only here.
         unsafe {
-            ffi::rocksdb_pinnableslice_destroy(self.ptr);
+            match self.owner {
+                Owner::CApi(ptr) => ffi::rocksdb_pinnableslice_destroy(ptr),
+                Owner::Shim(ptr) => ffi::rust_rocksdb_pinned_value_destroy(ptr),
+            }
         }
     }
 }
@@ -81,7 +93,27 @@ impl DBPinnableSlice<'_> {
         // SAFETY: caller guarantees `ptr` is a live pinnable slice.
         let data = unsafe { ffi::rocksdb_pinnableslice_value(ptr, &raw mut len) }.cast::<u8>();
         Self {
-            ptr,
+            owner: Owner::CApi(ptr),
+            data,
+            len,
+            db: PhantomData,
+        }
+    }
+
+    /// Takes ownership of a value a `*_batched_multi_get_pinned_values` shim
+    /// returned, whose bytes the shim reported as `data` and `len`.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be a live value from one of those shims that nothing else
+    /// will release, and `data`/`len` the bytes the shim reported for it.
+    pub(crate) unsafe fn from_shim(
+        value: *mut ffi::rust_rocksdb_pinned_value_t,
+        data: *const u8,
+        len: usize,
+    ) -> Self {
+        Self {
+            owner: Owner::Shim(value),
             data,
             len,
             db: PhantomData,

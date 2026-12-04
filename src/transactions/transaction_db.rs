@@ -29,10 +29,12 @@ use std::ffi::CStr;
 use crate::column_family::ColumnFamilyTtl;
 use crate::{
     AsColumnFamilyRef, BoundColumnFamily, ColumnFamily, ColumnFamilyDescriptor, DB,
-    DBIteratorWithThreadMode, DBPinnableSlice, DBRawIteratorWithThreadMode,
+    DBIteratorWithThreadMode, DBPinnableBatch, DBPinnableSlice, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Direction, Error, FlushOptions, FlushWalOptions, IteratorMode,
     MultiThreaded, Options, ReadOptions, SingleThreaded, SnapshotWithThreadMode, ThreadMode,
-    Transaction, TransactionDBOptions, TransactionOptions, WriteBatchWithTransaction, WriteOptions,
+    Transaction, TransactionDBOptions, TransactionOptions, TxnDBWritePolicy,
+    WriteBatchWithTransaction, WriteOptions,
+    batched_multi_get::{pinnable_batch, pinned_values, with_owned_key_slices},
     column_family::UnboundColumnFamily,
     db::{DBAccess, convert_values},
     db_options::OptionsMustOutliveDB,
@@ -104,11 +106,43 @@ type DefaultThreadMode = crate::MultiThreaded;
 /// ```
 pub struct TransactionDB<T: ThreadMode = DefaultThreadMode> {
     pub(crate) inner: *mut ffi::rocksdb_transactiondb_t,
+    /// Wrapper around the default column family handle, for the batched reads.
+    /// The shims accept null for the default family, but a system build then
+    /// has to fetch it through the base DB on every call; `cfs` holds the
+    /// default family only when it was opened by name. Null only if RocksDB
+    /// returned no base DB.
+    default_cf: *mut ffi::rocksdb_column_family_handle_t,
+    /// Whether the batched reads of two keys or more hold a snapshot of their
+    /// own when the caller set none. True for every write policy but
+    /// `WriteCommitted`, whose MultiGet already reads at one sequence number.
+    /// See [`TransactionDB::batched_multi_get_pinned`].
+    snapshot_if_unset: bool,
     cfs: T,
     path: PathBuf,
     // prepared 2pc transactions.
     prepared: Mutex<Vec<*mut rocksdb_transaction_t>>,
     _outlive: Vec<OptionsMustOutliveDB>,
+}
+
+/// Creates a wrapper around the default column family handle of `db`, or
+/// returns null if RocksDB hands back no base DB.
+///
+/// The base DB wrapper is only needed to reach the handle and is freed right
+/// away. `rocksdb_get_default_column_family_handle` copies the handle pointer,
+/// which RocksDB owns for the life of the DB, and marks the wrapper immortal,
+/// so `rocksdb_column_family_handle_destroy` later frees only the wrapper.
+fn default_column_family_handle(
+    db: *mut ffi::rocksdb_transactiondb_t,
+) -> *mut ffi::rocksdb_column_family_handle_t {
+    unsafe {
+        let base_db = ffi::rocksdb_transactiondb_get_base_db(db);
+        if base_db.is_null() {
+            return ptr::null_mut();
+        }
+        let cf = ffi::rocksdb_get_default_column_family_handle(base_db);
+        ffi::rocksdb_transactiondb_close_base_db(base_db);
+        cf
+    }
 }
 
 unsafe impl<T: ThreadMode> Send for TransactionDB<T> {}
@@ -348,6 +382,11 @@ impl<T: ThreadMode> TransactionDB<T> {
 
         Ok(TransactionDB {
             inner: db,
+            default_cf: default_column_family_handle(db),
+            snapshot_if_unset: !matches!(
+                txn_db_opts.get_write_policy(),
+                Some(TxnDBWritePolicy::WriteCommitted)
+            ),
             cfs: T::new_cf_map_internal(cf_map),
             path: path.as_ref().to_path_buf(),
             prepared: Mutex::new(prepared),
@@ -768,6 +807,291 @@ impl<T: ThreadMode> TransactionDB<T> {
         }
 
         convert_values(values, values_sizes, errors)
+    }
+
+    /// Whether [`Self::batched_multi_get_pinned`], [`Self::batched_multi_get_pinned_batch`]
+    /// and their variants read every key at one point in time when the read options carry
+    /// no snapshot.
+    ///
+    /// Always true under [`TxnDBWritePolicy::WriteCommitted`]. Under
+    /// [`TxnDBWritePolicy::WritePrepared`] and [`TxnDBWritePolicy::WriteUnprepared`], it is
+    /// true with the bundled RocksDB and false when rust-librocksdb-sys links a RocksDB
+    /// installed on the system (`ROCKSDB_LIB_DIR`, `ROCKSDB_USE_PKG_CONFIG`, or the FreeBSD
+    /// default). The reads then reach RocksDB through its C API, which has no way to add a
+    /// snapshot to the caller's read options, so each key is read at its own sequence
+    /// number. When this is false, set one with [`ReadOptions::set_snapshot`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rust_rocksdb::{Options, ReadOptions, TransactionDB, TransactionDBOptions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let mut opts = Options::default();
+    /// opts.create_if_missing(true);
+    /// let db: TransactionDB =
+    ///     TransactionDB::open(&opts, &TransactionDBOptions::default(), dir.path()).unwrap();
+    ///
+    /// // Taking and releasing a snapshot allocates and updates the DB's snapshot
+    /// // list, so take one only when the batch needs it. Under WriteCommitted,
+    /// // as here, it never does.
+    /// let snapshot = (!db.batched_multi_get_is_point_in_time()).then(|| db.snapshot());
+    /// assert!(snapshot.is_none());
+    /// let mut readopts = ReadOptions::default();
+    /// if let Some(snapshot) = &snapshot {
+    ///     readopts.set_snapshot(snapshot);
+    /// }
+    /// let values = db.batched_multi_get_pinned_opt([b"a".as_slice(), b"b"], true, &readopts);
+    /// assert_eq!(values.len(), 2);
+    /// ```
+    pub fn batched_multi_get_is_point_in_time(&self) -> bool {
+        !self.snapshot_if_unset
+            || unsafe { ffi::rust_rocksdb_batched_multi_get_snapshot_if_unset_supported() != 0 }
+    }
+
+    /// Returns pinned values for default-column-family keys in one native batch.
+    ///
+    /// Set `sorted_input` only when keys are sorted according to the column
+    /// family's comparator. Results stay in input order, including duplicates.
+    ///
+    /// Every key is read at one point in time: the snapshot set with
+    /// [`ReadOptions::set_snapshot`], or else the latest committed data when
+    /// the call starts. Under [`TxnDBWritePolicy::WritePrepared`] and
+    /// [`TxnDBWritePolicy::WriteUnprepared`], RocksDB's `MultiGet` reads each key
+    /// at its own sequence number, so without a snapshot a call of two keys or
+    /// more takes one for the read and releases it before returning. Prepared
+    /// but uncommitted writes stay hidden under every policy. Those two
+    /// policies read key by key, so they also ignore `sorted_input` and
+    /// [`ReadOptions::set_value_size_soft_limit`], and the statistics count the
+    /// call as one `get` per key rather than as a `MultiGet`.
+    ///
+    /// When rust-librocksdb-sys links a RocksDB installed on the system rather
+    /// than building the bundled one, the call cannot take a snapshot of its
+    /// own, so under those two policies set one to read at one point in time.
+    /// [`Self::batched_multi_get_is_point_in_time`] says which applies.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rust_rocksdb::{Options, TransactionDB, TransactionDBOptions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let mut opts = Options::default();
+    /// opts.create_if_missing(true);
+    /// let db: TransactionDB =
+    ///     TransactionDB::open(&opts, &TransactionDBOptions::default(), dir.path()).unwrap();
+    /// db.put(b"a", b"1").unwrap();
+    /// db.put(b"c", b"3").unwrap();
+    ///
+    /// // The keys are in order, so RocksDB need not sort them.
+    /// let values = db.batched_multi_get_pinned([b"a".as_slice(), b"b", b"c"], true);
+    /// let values: Vec<Option<&[u8]>> = values
+    ///     .iter()
+    ///     .map(|value| value.as_ref().unwrap().as_deref())
+    ///     .collect();
+    /// assert_eq!(values, [Some(b"1".as_slice()), None, Some(b"3".as_slice())]);
+    /// ```
+    pub fn batched_multi_get_pinned<K, I>(
+        &'_ self,
+        keys: I,
+        sorted_input: bool,
+    ) -> Vec<Result<Option<DBPinnableSlice<'_>>, Error>>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        DEFAULT_READ_OPTS.with(|opts| self.batched_multi_get_pinned_opt(keys, sorted_input, opts))
+    }
+
+    /// Returns pinned values for default-column-family keys in one native batch
+    /// using the provided read options.
+    pub fn batched_multi_get_pinned_opt<K, I>(
+        &'_ self,
+        keys: I,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Vec<Result<Option<DBPinnableSlice<'_>>, Error>>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        self.batched_multi_get_pinned_inner(self.default_cf, keys, sorted_input, readopts)
+    }
+
+    /// Returns pinned values for keys in one column family using one native batch.
+    ///
+    /// Set `sorted_input` only when keys are sorted according to the column
+    /// family's comparator. Results stay in input order, including duplicates.
+    pub fn batched_multi_get_pinned_cf<K, I>(
+        &'_ self,
+        cf: &impl AsColumnFamilyRef,
+        keys: I,
+        sorted_input: bool,
+    ) -> Vec<Result<Option<DBPinnableSlice<'_>>, Error>>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        DEFAULT_READ_OPTS
+            .with(|opts| self.batched_multi_get_pinned_cf_opt(cf, keys, sorted_input, opts))
+    }
+
+    /// Returns pinned values for keys in one column family using one native batch
+    /// and the provided read options.
+    pub fn batched_multi_get_pinned_cf_opt<K, I>(
+        &'_ self,
+        cf: &impl AsColumnFamilyRef,
+        keys: I,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Vec<Result<Option<DBPinnableSlice<'_>>, Error>>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        self.batched_multi_get_pinned_inner(cf.inner(), keys, sorted_input, readopts)
+    }
+
+    /// Returns one owner for all default-column-family pinned results.
+    ///
+    /// Values borrow from the returned batch. With the bundled RocksDB, that
+    /// avoids the native allocation and free that
+    /// [`Self::batched_multi_get_pinned`] makes for each found key; a RocksDB
+    /// installed on the system still makes one per found key. The read is the
+    /// same, including its point in time and what each write policy ignores.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rust_rocksdb::{Options, TransactionDB, TransactionDBOptions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let mut opts = Options::default();
+    /// opts.create_if_missing(true);
+    /// let db: TransactionDB =
+    ///     TransactionDB::open(&opts, &TransactionDBOptions::default(), dir.path()).unwrap();
+    /// db.put(b"a", b"1").unwrap();
+    ///
+    /// let batch = db
+    ///     .batched_multi_get_pinned_batch([b"a".as_slice(), b"b"], true)
+    ///     .unwrap();
+    /// assert_eq!(batch.get(0).unwrap().unwrap(), Some(b"1".as_slice()));
+    /// assert_eq!(batch.get(1).unwrap().unwrap(), None);
+    /// ```
+    pub fn batched_multi_get_pinned_batch<K, I>(
+        &'_ self,
+        keys: I,
+        sorted_input: bool,
+    ) -> Result<DBPinnableBatch<'_>, Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        DEFAULT_READ_OPTS
+            .with(|opts| self.batched_multi_get_pinned_batch_opt(keys, sorted_input, opts))
+    }
+
+    /// Returns one owner for all default-column-family pinned results using
+    /// the provided read options.
+    pub fn batched_multi_get_pinned_batch_opt<K, I>(
+        &'_ self,
+        keys: I,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Result<DBPinnableBatch<'_>, Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        self.create_pinnable_batch(self.default_cf, keys, sorted_input, readopts)
+    }
+
+    /// Returns one owner for all pinned results from one column family.
+    pub fn batched_multi_get_pinned_batch_cf<K, I>(
+        &'_ self,
+        cf: &impl AsColumnFamilyRef,
+        keys: I,
+        sorted_input: bool,
+    ) -> Result<DBPinnableBatch<'_>, Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        DEFAULT_READ_OPTS
+            .with(|opts| self.batched_multi_get_pinned_batch_cf_opt(cf, keys, sorted_input, opts))
+    }
+
+    /// Returns one owner for all pinned results from one column family using
+    /// the provided read options.
+    pub fn batched_multi_get_pinned_batch_cf_opt<K, I>(
+        &'_ self,
+        cf: &impl AsColumnFamilyRef,
+        keys: I,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Result<DBPinnableBatch<'_>, Error>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = K>,
+    {
+        self.create_pinnable_batch(cf.inner(), keys, sorted_input, readopts)
+    }
+
+    /// `cf` may be null, which selects the default column family.
+    fn create_pinnable_batch<K: AsRef<[u8]>>(
+        &self,
+        cf: *mut ffi::rocksdb_column_family_handle_t,
+        keys: impl IntoIterator<Item = K>,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Result<DBPinnableBatch<'_>, Error> {
+        with_owned_key_slices(keys, |keys| {
+            pinnable_batch(
+                keys.len(),
+                "rust_rocksdb_transactiondb_batched_multi_get_pinned",
+                |err| unsafe {
+                    ffi::rust_rocksdb_transactiondb_batched_multi_get_pinned(
+                        self.inner,
+                        readopts.inner,
+                        cf,
+                        keys.len(),
+                        keys.as_ptr(),
+                        c_uchar::from(sorted_input),
+                        c_uchar::from(self.snapshot_if_unset),
+                        err,
+                    )
+                },
+            )
+        })
+    }
+
+    /// `cf` may be null, which selects the default column family.
+    fn batched_multi_get_pinned_inner<K: AsRef<[u8]>>(
+        &self,
+        cf: *mut ffi::rocksdb_column_family_handle_t,
+        keys: impl IntoIterator<Item = K>,
+        sorted_input: bool,
+        readopts: &ReadOptions,
+    ) -> Vec<Result<Option<DBPinnableSlice<'_>>, Error>> {
+        with_owned_key_slices(keys, |keys| {
+            pinned_values(
+                keys.len(),
+                "rust_rocksdb_transactiondb_batched_multi_get_pinned_values",
+                |results, err| unsafe {
+                    ffi::rust_rocksdb_transactiondb_batched_multi_get_pinned_values(
+                        self.inner,
+                        readopts.inner,
+                        cf,
+                        keys.len(),
+                        keys.as_ptr(),
+                        c_uchar::from(sorted_input),
+                        c_uchar::from(self.snapshot_if_unset),
+                        results,
+                        err,
+                    )
+                },
+            )
+        })
     }
 
     pub fn put<K, V>(&self, key: K, value: V) -> Result<(), Error>
@@ -1291,6 +1615,9 @@ impl<T: ThreadMode> Drop for TransactionDB<T> {
         unsafe {
             self.prepared_transactions().clear();
             self.cfs.drop_all_cfs_internal();
+            if !self.default_cf.is_null() {
+                ffi::rocksdb_column_family_handle_destroy(self.default_cf);
+            }
             ffi::rocksdb_transactiondb_close(self.inner);
         }
     }

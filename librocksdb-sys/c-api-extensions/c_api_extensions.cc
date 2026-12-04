@@ -11,8 +11,11 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +26,9 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/version.h"
 #include "rocksdb/write_batch.h"
+#ifndef RUST_ROCKSDB_SYSTEM_BACKEND
+#include "rocksdb/utilities/transaction_db.h"
+#endif
 
 using ROCKSDB_NAMESPACE::BackgroundErrorRecoveryInfo;
 using ROCKSDB_NAMESPACE::CompactionJobInfo;
@@ -39,6 +45,9 @@ using ROCKSDB_NAMESPACE::Snapshot;
 using ROCKSDB_NAMESPACE::SliceParts;
 using ROCKSDB_NAMESPACE::Status;
 using ROCKSDB_NAMESPACE::SubcompactionJobInfo;
+#ifndef RUST_ROCKSDB_SYSTEM_BACKEND
+using ROCKSDB_NAMESPACE::TransactionDB;
+#endif
 using ROCKSDB_NAMESPACE::WriteStallInfo;
 using ROCKSDB_NAMESPACE::WriteBatch;
 using ROCKSDB_NAMESPACE::MemTableInfo;
@@ -316,6 +325,7 @@ extern "C" void rust_rocksdb_options_add_eventlistener(
 // `rocksdb/db/c.cc` as POD wrappers around a single C++ class:
 //
 //   struct rocksdb_t { DB* rep; };
+//   struct rocksdb_transactiondb_t { TransactionDB* rep; };
 //   struct rocksdb_readoptions_t { ReadOptions rep; /* trailing Slices */ };
 //   struct rocksdb_options_t { Options rep; };
 //   struct rocksdb_writebatch_t { WriteBatch rep; };
@@ -333,7 +343,8 @@ extern "C" void rust_rocksdb_options_add_eventlistener(
 // rocksdb's internal code reads from another, so the value never makes it
 // across. `tests/test_db_maintenance.rs`, `tests/test_event_listener.rs`,
 // `tests/test_multiget_pinned.rs`, `tests/test_batched_pinned_multiget.rs`
-// and, for the `rocksdb_snapshot_t` cast below,
+// (which also covers the `rocksdb_transactiondb_t` cast) and, for the
+// `rocksdb_snapshot_t` cast below,
 // `transaction_snapshot_sequence_number_without_set_snapshot` in
 // `tests/test_transaction_db.rs` each exercise one of these casts, so a
 // layout regression is detectable.
@@ -375,7 +386,26 @@ extern "C" unsigned char rust_rocksdb_options_get_open_files_async(
 }
 
 // -----------------------------------------------------------------------------
-// Batch-owned pinned MultiGet results
+// Batched pinned MultiGet
+//
+// One read, two ways to hand back its values:
+//   * a batch (`rust_rocksdb_pinnable_batch_t`) owns every value, and Rust
+//     borrows them from it;
+//   * per-key results (`rust_rocksdb_pinned_result_t`) give each found value
+//     its own owner (`rust_rocksdb_pinned_value_t`).
+//
+// Vendored builds call `DB::MultiGet` directly. Until a call returns, every
+// value is owned by a vector or by the caller's zeroed output array, so an
+// exception frees it. `WritePreparedTxnDB::IsInSnapshot` and
+// `CommitEntry64b` (write_prepared_txn_db.h) throw `std::runtime_error`, and
+// any step can throw `std::bad_alloc`. Upstream's
+// `*_batched_multi_get_cf_slice` functions in c.cc keep the values in `new[]`
+// arrays and do not catch. If MultiGet throws there, those arrays leak, and so
+// do the block-cache pins their values hold. Those functions also report a
+// failed `strdup` of an error message as NotFound.
+//
+// System builds see only the C API, so they call those functions and keep
+// both limitations.
 // -----------------------------------------------------------------------------
 
 struct rust_rocksdb_pinnable_batch_t {
@@ -399,6 +429,14 @@ struct rust_rocksdb_pinnable_batch_t {
 };
 
 #ifndef RUST_ROCKSDB_SYSTEM_BACKEND
+// A system build never defines this type: its pinned values are c.cc's
+// `rocksdb_pinnableslice_t`, passed through as this opaque type.
+struct rust_rocksdb_pinned_value_t {
+  explicit rust_rocksdb_pinned_value_t(PinnableSlice&& value)
+      : rep(std::move(value)) {}
+  PinnableSlice rep;
+};
+
 static constexpr size_t kRustRocksDbBatchNotFound =
     std::numeric_limits<size_t>::max();
 static constexpr size_t kRustRocksDbBatchError =
@@ -413,6 +451,11 @@ static DB* RustRocksDbRep(rocksdb_t* db) {
 static ColumnFamilyHandle* RustRocksDbColumnFamilyRep(
     rocksdb_column_family_handle_t* column_family) {
   return *reinterpret_cast<ColumnFamilyHandle**>(column_family);
+}
+
+// `struct rocksdb_transactiondb_t { TransactionDB* rep; };` in c.cc.
+static DB* RustRocksDbTransactionDbRep(rocksdb_transactiondb_t* txn_db) {
+  return *reinterpret_cast<TransactionDB**>(txn_db);
 }
 #endif
 
@@ -430,94 +473,444 @@ extern "C" void rust_rocksdb_resume(rocksdb_t* db, char** errptr) {
   }
 }
 
+// Runs `body`, turning any C++ exception into `*errptr`. Returns false if one
+// was thrown. `on_throw` runs first, before the message is allocated, so it
+// can free memory the message may need.
+template <typename Body, typename OnThrow>
+static bool RustCatchInto(char** errptr, const char* unknown, Body body,
+                          OnThrow on_throw) {
+  try {
+    body();
+    return true;
+  } catch (const std::exception& error) {
+    on_throw();
+    RustSaveMessage(errptr, error.what());
+  } catch (...) {
+    on_throw();
+    RustSaveMessage(errptr, unknown);
+  }
+  return false;
+}
+
+template <typename Body>
+static bool RustCatchInto(char** errptr, const char* unknown, Body body) {
+  return RustCatchInto(errptr, unknown, body, [] {});
+}
+
+static constexpr char kRustUnknownMultiGetException[] =
+    "unknown C++ exception in pinned MultiGet";
+
+// rocksdb_transactiondb_batched_multi_get_cf{,_slice} are new in 11.14. A
+// system build against older headers still compiles, and the TransactionDB
+// reads return an error instead.
+#if ROCKSDB_MAJOR > 11 || (ROCKSDB_MAJOR == 11 && ROCKSDB_MINOR >= 14)
+#define RUST_ROCKSDB_HAS_TRANSACTIONDB_BATCHED_MULTI_GET 1
+#else
+#define RUST_ROCKSDB_HAS_TRANSACTIONDB_BATCHED_MULTI_GET 0
+#endif
+
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+#if !RUST_ROCKSDB_HAS_TRANSACTIONDB_BATCHED_MULTI_GET
+// "Not implemented: " is how Status::NotSupported prints, so Rust reports
+// ErrorKind::NotSupported.
+static constexpr char kRustNoTransactionDbBatchedMultiGet[] =
+    "Not implemented: batched TransactionDB reads need RocksDB 11.14 or "
+    "newer, and the system RocksDB is older";
+#endif
+
+using RustColumnFamilyHandlePtr =
+    std::unique_ptr<rocksdb_column_family_handle_t,
+                    decltype(&rocksdb_column_family_handle_destroy)>;
+
+// The two arrays upstream's per-key C MultiGet fills, both starting out null.
+// Whatever is still in them when this goes out of scope is released, which
+// covers a throw partway through. Callers null each slot they take.
+struct RustCMultiGetOutput {
+  explicit RustCMultiGetOutput(size_t num_keys)
+      : values(num_keys, nullptr), errors(num_keys, nullptr) {}
+  RustCMultiGetOutput(const RustCMultiGetOutput&) = delete;
+  RustCMultiGetOutput& operator=(const RustCMultiGetOutput&) = delete;
+  ~RustCMultiGetOutput() {
+    for (auto* value : values) {
+      if (value != nullptr) {
+        rocksdb_pinnableslice_destroy(value);
+      }
+    }
+    for (auto* error : errors) {
+      if (error != nullptr) {
+        rocksdb_free(error);
+      }
+    }
+  }
+
+  std::vector<rocksdb_pinnableslice_t*> values;
+  std::vector<char*> errors;
+};
+
+// Fills `batch` from one upstream per-key C MultiGet. `multi_get(values,
+// errors)` fills both arrays.
+template <typename MultiGet>
+static void RustFillPinnableBatchFromC(rust_rocksdb_pinnable_batch_t* batch,
+                                       size_t num_keys, MultiGet multi_get) {
+  RustCMultiGetOutput output(num_keys);
+  multi_get(output.values.data(), output.errors.data());
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (output.errors[i] != nullptr) {
+      batch->errors.emplace(i, output.errors[i]);
+      rocksdb_free(output.errors[i]);
+      output.errors[i] = nullptr;
+    }
+  }
+  batch->system_values = std::move(output.values);
+  output.values.clear();
+}
+
+// Moves one upstream per-key C MultiGet into `results`.
+template <typename MultiGet>
+static void RustPinnedResultsFromCMultiGet(size_t num_keys,
+                                           rust_rocksdb_pinned_result_t* results,
+                                           MultiGet multi_get) {
+  RustCMultiGetOutput output(num_keys);
+  multi_get(output.values.data(), output.errors.data());
+  for (size_t i = 0; i < num_keys; ++i) {
+    rocksdb_pinnableslice_t* value = output.values[i];
+    if (value != nullptr) {
+      results[i].data = rocksdb_pinnableslice_value(value, &results[i].size);
+      results[i].value = reinterpret_cast<rust_rocksdb_pinned_value_t*>(value);
+      output.values[i] = nullptr;
+    }
+    results[i].error = output.errors[i];
+    output.errors[i] = nullptr;
+  }
+}
+
+// Runs `multi_get(column_family)` with `column_family` resolved, borrowing the
+// default column family's handle when it is null. The handle itself is
+// immortal; only the wrapper is freed.
+template <typename MultiGet>
+static void RustWithCColumnFamily(rocksdb_t* db,
+                                  rocksdb_column_family_handle_t* column_family,
+                                  MultiGet multi_get) {
+  RustColumnFamilyHandlePtr owned_default(
+      nullptr, &rocksdb_column_family_handle_destroy);
+  if (column_family == nullptr) {
+    owned_default.reset(rocksdb_get_default_column_family_handle(db));
+    column_family = owned_default.get();
+  }
+  multi_get(column_family);
+}
+
+#if RUST_ROCKSDB_HAS_TRANSACTIONDB_BATCHED_MULTI_GET
+// `RustWithCColumnFamily` for a TransactionDB, whose C API has no default
+// column family handle: borrow the base DB's. `owned_default` is declared
+// second so it is freed first.
+template <typename MultiGet>
+static void RustWithCColumnFamily(rocksdb_transactiondb_t* txn_db,
+                                  rocksdb_column_family_handle_t* column_family,
+                                  MultiGet multi_get) {
+  std::unique_ptr<rocksdb_t, decltype(&rocksdb_transactiondb_close_base_db)>
+      base_db(nullptr, &rocksdb_transactiondb_close_base_db);
+  RustColumnFamilyHandlePtr owned_default(
+      nullptr, &rocksdb_column_family_handle_destroy);
+  if (column_family == nullptr) {
+    base_db.reset(rocksdb_transactiondb_get_base_db(txn_db));
+    if (base_db == nullptr) {
+      throw std::runtime_error("rocksdb_transactiondb_get_base_db returned no DB");
+    }
+    owned_default.reset(
+        rocksdb_get_default_column_family_handle(base_db.get()));
+    column_family = owned_default.get();
+  }
+  multi_get(column_family);
+}
+#endif
+
+// Runs upstream's per-key C MultiGet once, handing `take` the call that fills
+// its two arrays. `take` is `RustFillPinnableBatchFromC` or
+// `RustPinnedResultsFromCMultiGet`, so both entry points share one dispatch.
+template <typename Take>
+static void RustCMultiGet(rocksdb_t* db, const rocksdb_readoptions_t* options,
+                          rocksdb_column_family_handle_t* column_family,
+                          size_t num_keys, const rocksdb_slice_t* keys,
+                          unsigned char sorted_input, Take take) {
+  RustWithCColumnFamily(db, column_family, [&](auto* cf) {
+    take([&](rocksdb_pinnableslice_t** values, char** errors) {
+      rocksdb_batched_multi_get_cf_slice(db, options, cf, num_keys, keys,
+                                         values, errors, sorted_input != 0);
+    });
+  });
+}
+
+template <typename Take>
+static void RustCMultiGet(rocksdb_transactiondb_t* txn_db,
+                          const rocksdb_readoptions_t* options,
+                          rocksdb_column_family_handle_t* column_family,
+                          size_t num_keys, const rocksdb_slice_t* keys,
+                          unsigned char sorted_input, Take take) {
+#if RUST_ROCKSDB_HAS_TRANSACTIONDB_BATCHED_MULTI_GET
+  RustWithCColumnFamily(txn_db, column_family, [&](auto* cf) {
+    take([&](rocksdb_pinnableslice_t** values, char** errors) {
+      rocksdb_transactiondb_batched_multi_get_cf_slice(
+          txn_db, options, cf, num_keys, keys, values, errors,
+          sorted_input != 0);
+    });
+  });
+#else
+  (void)txn_db;
+  (void)options;
+  (void)column_family;
+  (void)num_keys;
+  (void)keys;
+  (void)sorted_input;
+  (void)take;
+  throw std::runtime_error(kRustNoTransactionDbBatchedMultiGet);
+#endif
+}
+#else
+// Under WritePrepared and WriteUnprepared, `TransactionDB::MultiGet` reads
+// each key at its own latest sequence number unless `options.snapshot` is set
+// (`WritePreparedTxnDB::MultiGet` in write_prepared_txn_db_sync_and_async.h).
+// One call can then see a write for one key and miss it for the next, and a
+// key can fail with TryAgain. `DBImpl::MultiGet` reads every key at one
+// sequence number. This gives the TransactionDB read the same guarantee by
+// holding one snapshot for the call when the caller set none.
+//
+// A snapshot is not free there: `WritePreparedTxnDB::GetSnapshot` allocates
+// one and adds it to the DB's snapshot list, falling back to the DB mutex when
+// the lock-free insert fails. In the rare case where commits have evicted
+// entries past the latest published sequence, it also calls `AdvanceSeqByOne`,
+// which prepares and commits an empty transaction, and after 100 tries it
+// throws. So callers ask for one only when it changes what the read can see.
+class RustImplicitSnapshot {
+ public:
+  RustImplicitSnapshot(DB* db, const ReadOptions& options, bool wanted)
+      : db_(db), options_(&options) {
+    if (!wanted || options.snapshot != nullptr) {
+      return;
+    }
+    // Copy first: nothing is held yet if the copy throws.
+    copy_.emplace(options);
+    snapshot_ = db->GetSnapshot();
+    copy_->snapshot = snapshot_;
+    options_ = &*copy_;
+  }
+  RustImplicitSnapshot(const RustImplicitSnapshot&) = delete;
+  RustImplicitSnapshot& operator=(const RustImplicitSnapshot&) = delete;
+  ~RustImplicitSnapshot() {
+    if (snapshot_ != nullptr) {
+      db_->ReleaseSnapshot(snapshot_);
+    }
+  }
+
+  const ReadOptions& options() const { return *options_; }
+
+ private:
+  DB* db_;
+  const ReadOptions* options_;
+  std::optional<ReadOptions> copy_;
+  const Snapshot* snapshot_ = nullptr;
+};
+
+// `n` default-constructed `T`s: on the stack for up to 32, RocksDB's own
+// MultiGet batch (`MultiGetContext::MAX_BATCH_SIZE`), and on the heap past
+// that. Saves the two allocations a pair of vectors costs every call.
+template <typename T>
+class RustInlineArray {
+ public:
+  explicit RustInlineArray(size_t n) : size_(n) {
+    if (n > kInline) {
+      heap_ = std::make_unique<T[]>(n);
+      data_ = heap_.get();
+      return;
+    }
+    // The bytes implicitly hold an array of `kInline` Ts from the start of
+    // their lifetime ([intro.object]), and its elements come to life as the
+    // loop below builds them. Arithmetic on `data_` steps through that array.
+    // On a T* cast straight from the bytes, which points at an unsigned char,
+    // it would be undefined ([expr.add]).
+    data_ = *std::launder(reinterpret_cast<T (*)[kInline]>(inline_));
+    size_t built = 0;
+    try {
+      for (; built < n; ++built) {
+        new (data_ + built) T();
+      }
+    } catch (...) {
+      // The destructor does not run for a constructor that throws.
+      while (built > 0) {
+        data_[--built].~T();
+      }
+      throw;
+    }
+  }
+  RustInlineArray(const RustInlineArray&) = delete;
+  RustInlineArray& operator=(const RustInlineArray&) = delete;
+  ~RustInlineArray() {
+    if (heap_ == nullptr) {
+      for (size_t i = 0; i < size_; ++i) {
+        data_[i].~T();
+      }
+    }
+  }
+
+  T* data() { return data_; }
+  size_t size() const { return size_; }
+  T& operator[](size_t i) { return data_[i]; }
+  const T& operator[](size_t i) const { return data_[i]; }
+
+ private:
+  static constexpr size_t kInline = 32;
+
+  size_t size_;
+  T* data_;
+  std::unique_ptr<T[]> heap_;
+  alignas(T) unsigned char inline_[kInline * sizeof(T)];
+};
+
+// Runs one `DB::MultiGet` and passes its values and statuses to `take`. Values
+// pinned during the call stay valid after the snapshot is released: a pin
+// holds the memtable or block it points into, not the snapshot.
+template <typename Take>
+static void RustMultiGet(DB* db, rocksdb_column_family_handle_t* column_family,
+                         const rocksdb_readoptions_t* options,
+                         bool snapshot_if_unset, size_t num_keys,
+                         const rocksdb_slice_t* keys,
+                         unsigned char sorted_input, Take take) {
+  ColumnFamilyHandle* column_family_rep =
+      column_family == nullptr ? db->DefaultColumnFamily()
+                               : RustRocksDbColumnFamilyRep(column_family);
+  // One key is read at one sequence number already, so it needs no snapshot
+  // to be read at one point in time.
+  const RustImplicitSnapshot read(
+      db, *reinterpret_cast<const ReadOptions*>(options),
+      snapshot_if_unset && num_keys > 1);
+  RustInlineArray<PinnableSlice> values(num_keys);
+  RustInlineArray<Status> statuses(num_keys);
+  db->MultiGet(read.options(), column_family_rep, num_keys,
+               reinterpret_cast<const Slice*>(keys), values.data(),
+               statuses.data(), sorted_input != 0);
+  take(values, statuses);
+}
+
+// Keeps every found value in the batch instead of one heap-allocated owner per
+// key.
+static void RustFillPinnableBatch(rust_rocksdb_pinnable_batch_t* batch,
+                                  RustInlineArray<PinnableSlice>& values,
+                                  const RustInlineArray<Status>& statuses) {
+  size_t hit_count = 0;
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    if (statuses[i].ok()) {
+      ++hit_count;
+    }
+  }
+  batch->values.reserve(hit_count);
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    if (statuses[i].ok()) {
+      batch->result_indexes[i] = batch->values.size();
+      batch->values.emplace_back(std::move(values[i]));
+    } else if (!statuses[i].IsNotFound()) {
+      batch->result_indexes[i] = kRustRocksDbBatchError;
+      batch->errors.emplace(i, statuses[i].ToString());
+    }
+  }
+}
+
+// Gives each found value its own owner in `results`, which starts zeroed.
+static void RustFillPinnedResults(rust_rocksdb_pinned_result_t* results,
+                                  RustInlineArray<PinnableSlice>& values,
+                                  const RustInlineArray<Status>& statuses) {
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    if (statuses[i].ok()) {
+      auto* value = new rust_rocksdb_pinned_value_t(std::move(values[i]));
+      results[i].value = value;
+      results[i].data = value->rep.data();
+      results[i].size = value->rep.size();
+    } else if (!statuses[i].IsNotFound()) {
+      const std::string message = statuses[i].ToString();
+      results[i].error = RustDupMessage(message.data(), message.size());
+      if (results[i].error == nullptr) {
+        // A missing error would read as NotFound.
+        throw std::bad_alloc();
+      }
+    }
+  }
+}
+#endif
+
+extern "C" unsigned char
+rust_rocksdb_batched_multi_get_snapshot_if_unset_supported() {
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+  return 0;
+#else
+  return 1;
+#endif
+}
+
+// Shared by both builds' batch entry points: an empty batch never reaches
+// RocksDB.
+template <typename Fill>
+static rust_rocksdb_pinnable_batch_t* RustPinnableBatch(size_t num_keys,
+                                                        char** errptr,
+                                                        Fill fill) {
+  rust_rocksdb_pinnable_batch_t* result = nullptr;
+  RustCatchInto(errptr, kRustUnknownMultiGetException, [&] {
+    auto batch = std::make_unique<rust_rocksdb_pinnable_batch_t>();
+#ifndef RUST_ROCKSDB_SYSTEM_BACKEND
+    batch->result_indexes.resize(num_keys, kRustRocksDbBatchNotFound);
+#endif
+    if (num_keys != 0) {
+      fill(batch);
+    }
+    result = batch.release();
+  });
+  return result;
+}
+
 extern "C" rust_rocksdb_pinnable_batch_t*
 rust_rocksdb_batched_multi_get_pinned(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys, unsigned char sorted_input, char** errptr) {
-  try {
-    auto batch = std::make_unique<rust_rocksdb_pinnable_batch_t>();
+  return RustPinnableBatch(num_keys, errptr, [&](auto& batch) {
 #ifdef RUST_ROCKSDB_SYSTEM_BACKEND
-    batch->system_values.resize(num_keys, nullptr);
-    std::vector<char*> errors(num_keys, nullptr);
-    // Releases every per-key error string still held in `errors`, including
-    // when the drain loop below throws partway through. Destroying the vector
-    // only reclaims the array, not the strings it points at. The loop clears
-    // each slot as it takes ownership, so nothing is freed twice.
-    struct ErrorArrayGuard {
-      std::vector<char*>& errors;
-      ~ErrorArrayGuard() {
-        for (auto*& error : errors) {
-          if (error != nullptr) {
-            rocksdb_free(error);
-            error = nullptr;
-          }
-        }
-      }
-    } error_guard{errors};
-
-    using ColumnFamilyHandlePtr =
-        std::unique_ptr<rocksdb_column_family_handle_t,
-                        decltype(&rocksdb_column_family_handle_destroy)>;
-    ColumnFamilyHandlePtr owned_default(nullptr,
-                                        &rocksdb_column_family_handle_destroy);
-    if (column_family == nullptr) {
-      owned_default.reset(rocksdb_get_default_column_family_handle(db));
-      column_family = owned_default.get();
-    }
-    rocksdb_batched_multi_get_cf_slice(
-        db, options, column_family, num_keys, keys,
-        batch->system_values.data(), errors.data(), sorted_input != 0);
-    for (size_t i = 0; i < num_keys; ++i) {
-      if (errors[i] != nullptr) {
-        batch->errors.emplace(i, errors[i]);
-        rocksdb_free(errors[i]);
-        errors[i] = nullptr;
-      }
-    }
+    RustCMultiGet(db, options, column_family, num_keys, keys, sorted_input,
+                  [&](auto multi_get) {
+                    RustFillPinnableBatchFromC(batch.get(), num_keys,
+                                               multi_get);
+                  });
 #else
-    batch->result_indexes.resize(num_keys, kRustRocksDbBatchNotFound);
-    if (num_keys == 0) {
-      return batch.release();
-    }
-
-    DB* db_rep = RustRocksDbRep(db);
-    ColumnFamilyHandle* column_family_rep =
-        column_family == nullptr ? db_rep->DefaultColumnFamily()
-                                 : RustRocksDbColumnFamilyRep(column_family);
-    const auto* read_options = reinterpret_cast<const ReadOptions*>(options);
-    const auto* key_slices = reinterpret_cast<const Slice*>(keys);
-    std::vector<PinnableSlice> values(num_keys);
-    std::vector<Status> statuses(num_keys);
-
-    db_rep->MultiGet(*read_options, column_family_rep, num_keys, key_slices,
-                     values.data(), statuses.data(), sorted_input != 0);
-
-    size_t hit_count = 0;
-    for (const auto& status : statuses) {
-      if (status.ok()) {
-        ++hit_count;
-      }
-    }
-    batch->values.reserve(hit_count);
-    for (size_t i = 0; i < num_keys; ++i) {
-      if (statuses[i].ok()) {
-        batch->result_indexes[i] = batch->values.size();
-        batch->values.emplace_back(std::move(values[i]));
-      } else if (!statuses[i].IsNotFound()) {
-        batch->result_indexes[i] = kRustRocksDbBatchError;
-        batch->errors.emplace(i, statuses[i].ToString());
-      }
-    }
+    RustMultiGet(RustRocksDbRep(db), column_family, options,
+                 /*snapshot_if_unset=*/false, num_keys, keys, sorted_input,
+                 [&](auto& values, const auto& statuses) {
+                   RustFillPinnableBatch(batch.get(), values, statuses);
+                 });
 #endif
-    return batch.release();
-  } catch (const std::exception& error) {
-    RustSaveMessage(errptr, error.what());
-    return nullptr;
-  } catch (...) {
-    RustSaveMessage(errptr, "unknown C++ exception in pinned MultiGet");
-    return nullptr;
-  }
+  });
+}
+
+extern "C" rust_rocksdb_pinnable_batch_t*
+rust_rocksdb_transactiondb_batched_multi_get_pinned(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    unsigned char snapshot_if_unset, char** errptr) {
+  return RustPinnableBatch(num_keys, errptr, [&](auto& batch) {
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+    (void)snapshot_if_unset;
+    RustCMultiGet(txn_db, options, column_family, num_keys, keys, sorted_input,
+                  [&](auto multi_get) {
+                    RustFillPinnableBatchFromC(batch.get(), num_keys,
+                                               multi_get);
+                  });
+#else
+    // `MultiGet` is virtual, so this reaches the policy's own override,
+    // including WritePrepared's visibility rules.
+    RustMultiGet(RustRocksDbTransactionDbRep(txn_db), column_family, options,
+                 snapshot_if_unset != 0, num_keys, keys, sorted_input,
+                 [&](auto& values, const auto& statuses) {
+                   RustFillPinnableBatch(batch.get(), values, statuses);
+                 });
+#endif
+  });
 }
 
 extern "C" size_t rust_rocksdb_pinnable_batch_len(
@@ -590,6 +983,100 @@ extern "C" void rust_rocksdb_pinnable_batch_destroy(
   delete batch;
 }
 
+extern "C" void rust_rocksdb_pinned_value_destroy(
+    rust_rocksdb_pinned_value_t* value) {
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+  rocksdb_pinnableslice_destroy(
+      reinterpret_cast<rocksdb_pinnableslice_t*>(value));
+#else
+  delete value;
+#endif
+}
+
+static void RustReleasePinnedResults(size_t num_keys,
+                                     rust_rocksdb_pinned_result_t* results) {
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (results[i].value != nullptr) {
+      rust_rocksdb_pinned_value_destroy(results[i].value);
+    }
+    if (results[i].error != nullptr) {
+      rocksdb_free(results[i].error);
+    }
+    results[i] = rust_rocksdb_pinned_result_t{};
+  }
+}
+
+// Shared by both per-key entry points. `results` is zeroed first, and on an
+// exception everything already moved into it is released, so the caller sees
+// either every result or only the failure. The release comes before the
+// message is allocated, which may be the allocation that threw; if the
+// message cannot be allocated either, the return value still reports the
+// failure.
+template <typename Fill>
+static unsigned char RustPinnedResults(size_t num_keys,
+                                       rust_rocksdb_pinned_result_t* results,
+                                       char** errptr, Fill fill) {
+  for (size_t i = 0; i < num_keys; ++i) {
+    results[i] = rust_rocksdb_pinned_result_t{};
+  }
+  if (num_keys == 0) {
+    return 1;
+  }
+  return RustCatchInto(errptr, kRustUnknownMultiGetException, fill,
+                       [&] { RustReleasePinnedResults(num_keys, results); });
+}
+
+extern "C" unsigned char rust_rocksdb_batched_multi_get_pinned_values(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    rust_rocksdb_pinned_result_t* results, char** errptr) {
+  return RustPinnedResults(num_keys, results, errptr, [&] {
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+    RustCMultiGet(db, options, column_family, num_keys, keys, sorted_input,
+                  [&](auto multi_get) {
+                    RustPinnedResultsFromCMultiGet(num_keys, results,
+                                                   multi_get);
+                  });
+#else
+    RustMultiGet(RustRocksDbRep(db), column_family, options,
+                 /*snapshot_if_unset=*/false, num_keys, keys, sorted_input,
+                 [&](auto& values, const auto& statuses) {
+                   RustFillPinnedResults(results, values, statuses);
+                 });
+#endif
+  });
+}
+
+extern "C" unsigned char rust_rocksdb_transactiondb_batched_multi_get_pinned_values(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys, unsigned char sorted_input,
+    unsigned char snapshot_if_unset, rust_rocksdb_pinned_result_t* results,
+    char** errptr) {
+  return RustPinnedResults(num_keys, results, errptr, [&] {
+#ifdef RUST_ROCKSDB_SYSTEM_BACKEND
+    (void)snapshot_if_unset;
+    RustCMultiGet(txn_db, options, column_family, num_keys, keys, sorted_input,
+                  [&](auto multi_get) {
+                    RustPinnedResultsFromCMultiGet(num_keys, results,
+                                                   multi_get);
+                  });
+#else
+    RustMultiGet(RustRocksDbTransactionDbRep(txn_db), column_family, options,
+                 snapshot_if_unset != 0, num_keys, keys, sorted_input,
+                 [&](auto& values, const auto& statuses) {
+                   RustFillPinnedResults(results, values, statuses);
+                 });
+#endif
+  });
+}
+
+// Kept for callers of earlier releases; rust-rocksdb itself now uses
+// `rust_rocksdb_batched_multi_get_pinned_values`. Upstream's batched MultiGet
+// C function allocates with `new[]` and `strdup` and does not catch. If it
+// throws after filling some slots, release those so the caller sees only
+// `*errptr`. What it still holds in its own arrays is lost.
 extern "C" void rust_rocksdb_batched_multi_get_cf_slice_safe(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
@@ -599,34 +1086,23 @@ extern "C" void rust_rocksdb_batched_multi_get_cf_slice_safe(
     values[i] = nullptr;
     errors[i] = nullptr;
   }
-  try {
-    rocksdb_batched_multi_get_cf_slice(
-        db, options, column_family, num_keys, keys, values, errors,
-        sorted_input != 0);
-  } catch (const std::exception& error) {
-    for (size_t i = 0; i < num_keys; ++i) {
-      if (values[i] != nullptr) {
-        rocksdb_pinnableslice_destroy(values[i]);
-        values[i] = nullptr;
-      }
-      if (errors[i] != nullptr) {
-        rocksdb_free(errors[i]);
-        errors[i] = nullptr;
-      }
+  const bool ok = RustCatchInto(errptr, kRustUnknownMultiGetException, [&] {
+    rocksdb_batched_multi_get_cf_slice(db, options, column_family, num_keys,
+                                       keys, values, errors,
+                                       sorted_input != 0);
+  });
+  if (ok) {
+    return;
+  }
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (values[i] != nullptr) {
+      rocksdb_pinnableslice_destroy(values[i]);
+      values[i] = nullptr;
     }
-    RustSaveMessage(errptr, error.what());
-  } catch (...) {
-    for (size_t i = 0; i < num_keys; ++i) {
-      if (values[i] != nullptr) {
-        rocksdb_pinnableslice_destroy(values[i]);
-        values[i] = nullptr;
-      }
-      if (errors[i] != nullptr) {
-        rocksdb_free(errors[i]);
-        errors[i] = nullptr;
-      }
+    if (errors[i] != nullptr) {
+      rocksdb_free(errors[i]);
+      errors[i] = nullptr;
     }
-    RustSaveMessage(errptr, "unknown C++ exception in batched MultiGet");
   }
 }
 

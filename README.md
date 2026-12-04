@@ -31,7 +31,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rust-rocksdb = "0.54"
+rust-rocksdb = "0.55"
 ```
 
 ### Basic Example

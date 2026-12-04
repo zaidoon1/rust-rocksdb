@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.55.0 (2026-12-04)
+
+This release moves the bundled RocksDB from 11.12.0 to 11.14.0 and wraps
+the C API it added, including batched pinned reads on `TransactionDB`. With
+the bundled RocksDB, batched reads on `DB` no longer leak when RocksDB
+throws. Windows builds against a system RocksDB now compile the crate's C++
+shim with exception unwinding, and `DBRawIterator::prepare_value` is new.
+Before upgrading, read the `EnvPriority::User` fix and the upstream behavior
+changes below.
+
+`rust-librocksdb-sys` moves to 0.50.0+11.14.0.
 
 ### RocksDB 11.14
 
@@ -12,7 +22,7 @@
   [11.13.0 and 11.14.0](https://github.com/meta/rocksdb/blob/v11.14.0/HISTORY.md).
   ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 - feat: wrap the C API that 11.13 and 11.14 added. Each setter has a
-  matching getter.
+  matching getter. ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
   - `BlockBasedOptions::set_index_mode`, with the new `BlockBasedIndexMode`
     enum, chooses which indexes an SST is written with and which one reads
     use. `ReadOptions::set_read_index`, with the new `ReadIndex` enum,
@@ -53,7 +63,7 @@
   them. Use `set_index_mode` with `BlockBasedIndexMode::CustomDefault` or
   `BlockBasedIndexMode::StandardRequired`. Once `set_index_mode` is called,
   its mode wins over both, whichever order the calls come in. They still
-  work.
+  work. ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 - build(librocksdb-sys): the `coroutines` feature follows RocksDB's new folly
   pin. It links libunwind, no longer links `boost_regex` or `boost_system`,
   and finds the boost libraries under `lib64` as well as `lib`.
@@ -63,7 +73,7 @@
   the rerun left each changed dependency's old `installed/<name>-<hash>`
   directory beside the new one, and `build.rs` panicked on the pair. libevent
   and libsodium are found under `lib64` as well as `lib`, as folly.mk finds
-  libevent.
+  libevent. ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 - fix: 11.14 inserts a `READ` thread pool before `USER` in `Env::Priority`.
   `EnvPriority::User` is now 4 to match, so `CompactionServiceJobInfo::priority`
   keeps decoding `USER` correctly and returns `None` for `READ`, which has no
@@ -71,6 +81,7 @@
   `READ` as `User`. Code that casts `EnvPriority::User` to an integer sees 4
   instead of 3. The `User` docs no longer call it a thread pool, since
   upstream says it isn't one.
+  ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 
 These upstream changes are visible through this crate's API:
 
@@ -132,7 +143,7 @@ These upstream changes are visible through this crate's API:
   values pinned, and an error message it failed to allocate came back as
   `Ok(None)`. Vendored builds now read through RocksDB's C++ `MultiGet` and
   own every value until the call returns. System builds still use the C
-  function.
+  function. ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 - fix: on Windows MSVC targets, builds against a system RocksDB
   (`ROCKSDB_LIB_DIR` or pkg-config) compiled the crate's C++ shim without
   exception unwinding. cl.exe built it anyway and skipped the destructors
@@ -144,6 +155,7 @@ These upstream changes are visible through this crate's API:
   `/EHsc`: it tells the compiler `extern "C"` functions never throw, and
   clang-cl then drops the catches around calls to them. Remove the option,
   or follow it with `/EHc-`.
+  ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 
 ### Performance
 
@@ -160,6 +172,7 @@ These upstream changes are visible through this crate's API:
   `DB::batched_multi_get_pinned` takes 11% less time at 1 key and 8% less at 4
   keys, and `DB::batched_multi_get_pinned_batch` 6% less at 1 key. At 32 keys
   the difference is within 1%, which is noise.
+  ([#339](https://github.com/zaidoon1/rust-rocksdb/pull/339))
 - perf: probers built without caller-supplied options (`prefix_prober`,
   `prefix_prober_cf`, `OwnedPrefixProber::new` and `OwnedPrefixProber::new_cf`)
   share one static `ReadOptions` instead of creating and destroying a C++

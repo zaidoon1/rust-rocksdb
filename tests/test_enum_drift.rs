@@ -243,11 +243,15 @@ fn env_priority_matches_the_cpp_header() {
     let cpp = parse_cpp_enum(&header, "enum Priority");
 
     // TOTAL counts the pools rather than naming one, so a pool inserted
-    // anywhere shifts it, exactly like the count sentinels above.
+    // anywhere shifts it, exactly like the count sentinels above. READ has no
+    // variant and must decode to `None`, so its position is pinned too: right
+    // after HIGH and right before USER, with nothing else in between.
     assert_value(&cpp, "BOTTOM", EnvPriority::Bottom as i64);
     assert_value(&cpp, "LOW", EnvPriority::Low as i64);
     assert_value(&cpp, "HIGH", EnvPriority::High as i64);
+    assert_value(&cpp, "READ", EnvPriority::High as i64 + 1);
     assert_value(&cpp, "USER", EnvPriority::User as i64);
+    assert_value(&cpp, "READ", EnvPriority::User as i64 - 1);
     assert_value(&cpp, "TOTAL", EnvPriority::User as i64 + 1);
 }
 

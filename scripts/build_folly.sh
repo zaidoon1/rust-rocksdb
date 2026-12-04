@@ -18,6 +18,83 @@
 # The build is slow (~15-30 minutes on a clean machine, longer on CI). It
 # downloads several hundred MB of source archives. On a warm cache the script
 # is a near no-op.
+#
+# Sourcing the script defines the functions below and does nothing else, which
+# is how tests/test_build_folly_script.rs exercises them.
+
+# The FOLLY_COMMIT_HASH that the install under a scratch dir was built from.
+folly_commit_stamp() {
+    echo "$1/folly-commit-hash.txt"
+}
+
+# getdeps installs folly's dependencies to installed/<name>-<hash>, where the
+# hash covers the dependency's manifest. A new FOLLY_COMMIT_HASH changes some
+# of those manifests, so building it over an older install leaves both
+# <name>-<old hash> and <name>-<new hash> behind. librocksdb-sys/build.rs then
+# refuses to choose between them, and the patchelf step below may pick the
+# old one. So start over whenever the install in "$1" was built from a commit
+# other than "$2", or from one this script did not record. Downloads and
+# extracted sources are kept: they are named after their archives.
+reset_stale_folly_install() {
+    local scratch_dir="$1" commit="$2" stamp built_from
+    stamp="$(folly_commit_stamp "$scratch_dir")"
+    built_from="$(cat "$stamp" 2>/dev/null || echo "an unrecorded commit")"
+    if [ "$built_from" = "$commit" ]; then
+        return 0
+    fi
+    rm -f "$stamp"
+    if [ -d "$scratch_dir/installed" ] || [ -d "$scratch_dir/build" ]; then
+        echo ">>> Removing the folly build from $built_from (now $commit)..."
+        rm -rf "$scratch_dir/installed" "$scratch_dir/build"
+    fi
+}
+
+# Written only once getdeps has finished, so an interrupted build is redone.
+record_folly_install() {
+    echo "$2" > "$(folly_commit_stamp "$1")"
+}
+
+# RocksDB's folly.mk patchelfs libglog.so to embed an rpath pointing at
+# gflags, because folly's getdeps build links libglog -> libgflags but
+# doesn't bake the lookup path in. Without this, ld.so cannot resolve
+# libgflags when loading libglog at runtime, even if the user's binary has
+# an rpath to libglog. glog installs through CMake's GNUInstallDirs, so its
+# library may be in lib64. gflags 2.3.0 picks its own directory, lib unless
+# LIB_SUFFIX is set, which getdeps does not do; the rpath names the directory
+# that holds libgflags rather than assuming it. A warm rerun keeps the patched
+# libglog, so an rpath already there is not added again. "$1" is the
+# installed/ dir, and PATCHELF overrides the patchelf binary.
+patch_glog_rpath() {
+    local installed_dir="$1" patchelf="${PATCHELF:-patchelf}"
+    local gflags_dir glog_dir glog_so gflags_so gflags_lib
+    # Every lookup ends in `|| true`: under pipefail a failed `ls` would end
+    # the script.
+    gflags_dir="$(ls -d "$installed_dir/gflags-"* 2>/dev/null | head -1 || true)"
+    glog_dir="$(ls -d "$installed_dir/glog-"* 2>/dev/null | head -1 || true)"
+    if [ -z "$glog_dir" ] || [ -z "$gflags_dir" ]; then
+        return 0
+    fi
+    glog_so="$(ls "$glog_dir"/lib*/libglog.so.*.*.* 2>/dev/null | head -1 || true)"
+    if [ -z "$glog_so" ]; then
+        echo "Warning: could not locate libglog shared object to patchelf." >&2
+        return 0
+    fi
+    gflags_so="$(ls "$gflags_dir"/lib*/libgflags.so* 2>/dev/null | head -1 || true)"
+    if [ -z "$gflags_so" ]; then
+        echo "Warning: could not locate libgflags shared object for libglog's rpath." >&2
+        return 0
+    fi
+    gflags_lib="$(dirname "$gflags_so")"
+    case ":$("$patchelf" --print-rpath "$glog_so"):" in
+        *":$gflags_lib:"*) return 0 ;;
+    esac
+    echo ">>> Patching $glog_so to find libgflags in $gflags_lib..."
+    "$patchelf" --add-rpath "$gflags_lib" "$glog_so"
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
 
 set -euo pipefail
 
@@ -63,6 +140,7 @@ fi
 FOLLY_DIR="$ROCKSDB_DIR/third-party/folly"
 mkdir -p "$ROCKSDB_DIR/third-party"
 mkdir -p "$SCRATCH_DIR"
+reset_stale_folly_install "$SCRATCH_DIR" "$FOLLY_COMMIT_HASH"
 
 # Written below if we end up building liburing ourselves. Cleared first so a
 # re-run on a warm scratch dir cannot leave a stale prefix behind.
@@ -152,13 +230,15 @@ echo ">>> Applying upstream patches..."
 # `checkout_folly` target. The first two let the upstream folly commit compile
 # cleanly against a modern toolchain. The third points getdeps' libaio
 # manifest at Debian's copy of the release archive, because Pagure was
-# decommissioned and the original URL now 404s; folly needs libaio on Linux
-# and getdeps builds it from source. They are idempotent across re-runs.
+# decommissioned and its URL now 404s; folly needs libaio on Linux and getdeps
+# builds it from source. The pinned folly's manifest already carries the
+# sha256 and subdir of that same archive, so only the URL needs rewriting.
+# They are idempotent across re-runs.
 perl -pi -e 's/(#include <atomic>)/$1\n#include <cstring>/ unless /#include <cstring>/' \
     "$FOLLY_DIR/folly/lang/Exception.h"
 perl -pi -e 's/: environ/: (const char**)(environ)/ unless /\(const char\*\*\)\(environ\)/' \
     "$FOLLY_DIR/folly/Subprocess.cpp"
-perl -pi -e 's|https://pagure.io/libaio/archive/libaio-0.3.113/libaio-libaio-0.3.113.tar.gz|https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz|; s|716c7059703247344eb066b54ecbc3ca2134f0103307192e6c2b7dab5f9528ab|2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b|; s|subdir = libaio-libaio-0.3.113|subdir = libaio-0.3.113|' \
+perl -pi -e 's|https://releases.pagure.org/libaio/libaio-0.3.113.tar.gz|https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz|' \
     "$FOLLY_DIR/build/fbcode_builder/manifests/libaio"
 
 # getdeps pulls autoconf/automake/libtool from ftpmirror.gnu.org, which
@@ -183,24 +263,12 @@ CXXFLAGS=" -DHAVE_CXX11_ATOMIC " \
 python3 build/fbcode_builder/getdeps.py \
     --scratch-path "$SCRATCH_DIR" \
     build --no-tests
+record_folly_install "$SCRATCH_DIR" "$FOLLY_COMMIT_HASH"
 
-# RocksDB's folly.mk patchelfs libglog.so to embed an rpath pointing at
-# gflags, because folly's getdeps build links libglog -> libgflags but
-# doesn't bake the lookup path in. Without this, ld.so cannot resolve
-# libgflags when loading libglog at runtime, even if the user's binary has
-# an rpath to libglog.
+# The commit is recorded before patching: if patchelf fails, a rerun keeps
+# the build and only patches again, since patch_glog_rpath runs every time.
 INSTALLED_DIR="$SCRATCH_DIR/installed"
-GFLAGS_DIR="$(ls -d "$INSTALLED_DIR/gflags-"* 2>/dev/null | head -1)"
-GLOG_DIR="$(ls -d "$INSTALLED_DIR/glog-"* 2>/dev/null | head -1)"
-if [ -n "$GLOG_DIR" ] && [ -n "$GFLAGS_DIR" ]; then
-    GLOG_SO="$(ls "$GLOG_DIR"/lib*/libglog.so.*.*.* 2>/dev/null | head -1 || true)"
-    if [ -n "$GLOG_SO" ]; then
-        echo ">>> Patching $GLOG_SO to find libgflags via rpath..."
-        patchelf --add-rpath "$GFLAGS_DIR/lib" "$GLOG_SO"
-    else
-        echo "Warning: could not locate libglog shared object to patchelf." >&2
-    fi
-fi
+patch_glog_rpath "$INSTALLED_DIR"
 
 cat <<EOF
 

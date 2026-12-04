@@ -137,6 +137,17 @@ These upstream changes are visible through this crate's API:
   `Ok(None)`. Vendored builds now read through RocksDB's C++ `MultiGet` and
   own every value until the call returns. System builds still use the C
   function.
+- fix: on Windows MSVC targets, builds against a system RocksDB
+  (`ROCKSDB_LIB_DIR` or pkg-config) compiled the crate's C++ shim without
+  exception unwinding. cl.exe built it anyway and skipped the destructors
+  between a throw and its catch, so a C++ exception during a call leaked
+  what the shim held, such as the default column family handle a batched read
+  creates; clang-cl refused to build it. The shim now gets `/EHs`, and fails
+  to compile without unwinding. The build also stops, saying which options
+  to change, if `CXXFLAGS`, `CXX`, `CL` or `_CL_` brings back the `c` of
+  `/EHsc`: it tells the compiler `extern "C"` functions never throw, and
+  clang-cl then drops the catches around calls to them. Remove the option,
+  or follow it with `/EHc-`.
 
 ### Performance
 

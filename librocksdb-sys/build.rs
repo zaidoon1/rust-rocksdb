@@ -20,6 +20,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+#[path = "build_support/msvc_eh.rs"]
+mod msvc_eh;
 #[path = "build_support/x86.rs"]
 mod x86;
 
@@ -203,6 +205,9 @@ fn main() {
         "CFLAGS",
         "CXXFLAGS",
         "CXXSTDLIB",
+        // Options cl.exe and clang-cl read before and after their command line.
+        "CL",
+        "_CL_",
         "CARGO_ENCODED_RUSTFLAGS",
         // Bindgen
         "BINDGEN_EXTRA_CLANG_ARGS",
@@ -288,6 +293,10 @@ fn main() {
     }
 
     bindings::generate(&backend);
+
+    if !docs_rs_build() {
+        extensions::record_system_backend_compiler(&target);
+    }
 
     emit_metadata(&backend);
 }
@@ -2061,23 +2070,10 @@ fn env_truthy(name: &str) -> bool {
 mod extensions {
     use super::*;
 
-    /// Compile `c_api_extensions.cc` as a small standalone static
-    /// archive and emit the cargo link directives to pull it into the
-    /// final binary. Used only on the System backend; the Vendored
-    /// backend folds the same source into `librocksdb.a` directly.
-    pub(super) fn build_for_system_backend(target: &Target, backend: &Backend) {
+    /// The `cc::Build` that compiles `c_api_extensions.cc` for the System
+    /// backend, before its include dirs and source file are added.
+    fn system_backend_config(target: &Target) -> cc::Build {
         let mut cfg = cc::Build::new();
-
-        // The extension references types from `rocksdb/options.h` and
-        // `rocksdb/table.h`, plus the opaque-handle types from
-        // `rocksdb/c.h`. Pass the system rocksdb's include dirs so those
-        // resolve against the version the user has installed.
-        cfg.include("c-api-extensions/");
-        for inc in backend.all_includes() {
-            cfg.include(inc);
-        }
-
-        cfg.file("c-api-extensions/c_api_extensions.cc");
         cfg.define("RUST_ROCKSDB_SYSTEM_BACKEND", None);
         // `base_cfg` defines this for the vendored build, where the same
         // source file is compiled into librocksdb.a. Without it here, one
@@ -2096,6 +2092,17 @@ mod extensions {
         // `rocksdb/options.h`.
         let cxx_std = env::var("ROCKSDB_CXX_STD").unwrap_or_else(|_| DEFAULT_CXX_STD.to_string());
         if target.is_msvc() {
+            // cc adds no `/EH` flag. Without one, cl.exe compiles the shim's
+            // try/catch but runs no destructors while an exception unwinds
+            // (warning C4530), so a throw skips the guards that free C API
+            // objects, and clang-cl rejects `try` outright. Not the vendored
+            // build's `/EHsc`: its `c` tells the compiler that `extern "C"`
+            // functions never throw, and this shim exists to catch what c.cc's
+            // `extern "C"` functions throw. Under `/EHsc` the compiler may
+            // drop those catches, and clang-cl does. Options from elsewhere
+            // can still turn `c` back on, which
+            // `ensure_shim_catches_throws_from_c_functions` refuses.
+            cfg.flag("-EHs");
             cfg.flag(format!("/std:{cxx_std}"));
         } else {
             cfg.flag(format!("-std={cxx_std}"));
@@ -2105,7 +2112,138 @@ mod extensions {
         }
 
         apply_native_dev_defaults(&mut cfg);
+        cfg
+    }
+
+    /// Compile `c_api_extensions.cc` as a small standalone static
+    /// archive and emit the cargo link directives to pull it into the
+    /// final binary. Used only on the System backend; the Vendored
+    /// backend folds the same source into `librocksdb.a` directly.
+    pub(super) fn build_for_system_backend(target: &Target, backend: &Backend) {
+        let mut cfg = system_backend_config(target);
+        if target.is_msvc() {
+            ensure_shim_catches_throws_from_c_functions(&cfg);
+        }
+
+        // The extension references types from `rocksdb/options.h` and
+        // `rocksdb/table.h`, plus the opaque-handle types from
+        // `rocksdb/c.h`. Pass the system rocksdb's include dirs so those
+        // resolve against the version the user has installed.
+        cfg.include("c-api-extensions/");
+        for inc in backend.all_includes() {
+            cfg.include(inc);
+        }
+
+        cfg.file("c-api-extensions/c_api_extensions.cc");
         cfg.compile("rust_rocksdb_c_api_extensions");
+    }
+
+    /// Panics unless cl.exe or clang-cl would compile the shim able to catch
+    /// what an `extern "C"` function throws. `-EHs` from
+    /// [`system_backend_config`] is not the last word: cc puts `CXXFLAGS`
+    /// after it and options embedded in `CXX` before it, and the compiler
+    /// reads `CL` before its command line and `_CL_` after it. A `/EHsc` in
+    /// any of those turns `c` back on, and the shim's own `_CPPUNWIND` check
+    /// cannot see that, because `c` defines no macro.
+    fn ensure_shim_catches_throws_from_c_functions(cfg: &cc::Build) {
+        use msvc_eh::ExceptionModel;
+
+        // `compile` reports a compiler cc cannot find.
+        let Ok(tool) = cfg.try_get_compiler() else {
+            return;
+        };
+        // The arguments of the command cc runs, not `Tool::args`, which leaves
+        // out the options embedded in `CXX`.
+        let args: Vec<String> = tool
+            .to_command()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        // Lossy rather than `env::var`, which would treat a value that is not
+        // UTF-8 as unset and miss the options in it.
+        let variable = |key| env::var_os(key).map(|value| value.to_string_lossy().into_owned());
+        let cl = variable("CL");
+        let cl_after = variable("_CL_");
+        let model = ExceptionModel::of_run(
+            cl.as_deref(),
+            args.iter().map(String::as_str),
+            cl_after.as_deref(),
+        );
+        if model.catches_throws_from_c_functions() {
+            return;
+        }
+        let options = |args: &mut dyn Iterator<Item = &str>| {
+            let options: Vec<&str> = args
+                .filter(|arg| ExceptionModel::is_exception_option(arg))
+                .collect();
+            if options.is_empty() {
+                "none".to_owned()
+            } else {
+                options.join(" ")
+            }
+        };
+        let in_variable = |value: &Option<String>| {
+            options(&mut value.iter().flat_map(|value| value.split_whitespace()))
+        };
+        panic!(
+            "librocksdb-sys compiles its C++ shim for a system RocksDB with \
+             -EHs, so that it catches the C++ exceptions RocksDB's C API \
+             functions throw, but other options undo that. In the order the \
+             compiler reads them, its exception options are: CL: {}; command \
+             line (with CXX and CXXFLAGS): {}; _CL_: {}. A `c`, as in /EHsc, \
+             tells the compiler `extern \"C\"` functions never throw, so it may \
+             drop those catches and let an exception end the process. Remove \
+             the option, or follow it with /EHc-.",
+            in_variable(&cl),
+            options(&mut args.iter().map(String::as_str)),
+            in_variable(&cl_after),
+        );
+    }
+
+    /// Writes the command that compiles the System backend's shim and points
+    /// `RUST_ROCKSDB_SYSTEM_SHIM_COMPILER` at it. No CI job links a system
+    /// RocksDB, so `tests/system_backend_shim.rs` compiles the shim itself,
+    /// and with this it uses what a system build would: `CXX` with any
+    /// wrapper such as ccache, `CXXFLAGS`, the target's flags and
+    /// `ROCKSDB_CXX_STD`.
+    ///
+    /// One line per item, tab separated: `program`, the `compiler` behind any
+    /// wrapper, then an `arg` line per argument, then an `env` line per
+    /// variable cc sets for the compiler, such as the `INCLUDE` and `LIB` that
+    /// cl.exe needs. Only those: the command cc builds also carries the whole
+    /// build script environment, which can hold secrets. The file is empty if
+    /// cc cannot resolve a compiler.
+    pub(super) fn record_system_backend_compiler(target: &Target) {
+        use std::fmt::Write as _;
+
+        let command = match system_backend_config(target).try_get_compiler() {
+            Ok(tool) => {
+                let command = tool.to_command();
+                let mut lines = String::new();
+                let program = command.get_program().to_string_lossy();
+                writeln!(lines, "program\t{program}").unwrap();
+                writeln!(lines, "compiler\t{}", tool.path().display()).unwrap();
+                for arg in command.get_args() {
+                    writeln!(lines, "arg\t{}", arg.to_string_lossy()).unwrap();
+                }
+                // `get_envs` replaces `env` only from cc 1.10, and this
+                // crate takes any cc from 1.2.
+                #[allow(deprecated)]
+                let envs = tool.env();
+                for (key, value) in envs {
+                    let (key, value) = (key.to_string_lossy(), value.to_string_lossy());
+                    writeln!(lines, "env\t{key}\t{value}").unwrap();
+                }
+                lines
+            }
+            Err(_) => String::new(),
+        };
+        let path = out_dir().join("system-backend-shim-compiler.txt");
+        std::fs::write(&path, command).expect("write the system shim's compiler command");
+        println!(
+            "cargo::rustc-env=RUST_ROCKSDB_SYSTEM_SHIM_COMPILER={}",
+            path.display()
+        );
     }
 }
 

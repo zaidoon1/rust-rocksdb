@@ -21,7 +21,6 @@ keywords = ["database", "embedded", "LSM-tree", "persistence"]
 # run `./scripts/build_folly.sh`, so shipping the instructions without the
 # script would be worse than shipping both.
 exclude = [
-    ".coderabbit.yaml",
     ".github/**",
     ".gitignore",
     ".gitmodules",

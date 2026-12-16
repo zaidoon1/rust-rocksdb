@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- breaking: `CompactionFilterFactory` now requires `Send + Sync`, and
+  `create` takes `&self` instead of `&mut self`. RocksDB calls `create` on
+  one shared factory from several compaction threads at once, so the old
+  `&mut self` was undefined behavior whenever two compactions overlapped. A
+  factory with mutable state needs an atomic or a mutex. The filters it
+  returns are unchanged and still don't need to be thread-safe. The bound
+  also applies to `CompactionServiceOptionsOverride::set_compaction_filter_factory`.
+  (Mateo C) ([#354](https://github.com/zaidoon1/rust-rocksdb/pull/354))
+
 ## 0.55.0 (2026-12-04)
 
 This release moves the bundled RocksDB from 11.12.0 to 11.14.0 and wraps

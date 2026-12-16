@@ -30,3 +30,6 @@ extern crate tikv_jemalloc_sys;
 extern crate zstd_sys;
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+#[cfg(test)]
+mod test;

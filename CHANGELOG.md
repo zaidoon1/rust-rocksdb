@@ -12,6 +12,38 @@
   returns are unchanged and still don't need to be thread-safe. The bound
   also applies to `CompactionServiceOptionsOverride::set_compaction_filter_factory`.
   (Mateo C) ([#354](https://github.com/zaidoon1/rust-rocksdb/pull/354))
+- breaking: `CompactionFilterFn`, the closure bound on
+  `Options::set_compaction_filter` and
+  `CompactionServiceOptionsOverride::set_compaction_filter`, is now
+  `Fn + Send + Sync` instead of `FnMut + Send`. RocksDB calls a filter set
+  this way from several compaction threads at once, and with `FnMut` those
+  calls aliased the closure. A closure that changes what it captures needs an
+  atomic or a mutex now, or a `CompactionFilterFactory` if the state belongs
+  to one compaction. Calls still run in parallel. Reported in
+  rust-rocksdb/rust-rocksdb#1139. ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+- breaking: `DBWALIterator` has a lifetime now, and `get_updates_since`
+  returns `DBWALIterator<'_>`, so the iterator can no longer outlive the DB it
+  reads from. (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+- breaking: `SliceTransform::inner` is `pub(crate)` now. Safe code could
+  wrap the same raw handle twice and have it freed twice.
+  (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+
+### Fixes
+
+- fix: creating a column family on an open DB now keeps what the options
+  point at, such as a custom comparator or compaction filter, alive until the
+  DB closes. Dropping the `Options` right after `create_cf` used to free them
+  while the new family still used them. This covers every create path:
+  `create_cf`, `create_cf_with_ttl`, `create_cfs` and
+  `create_column_family_with_import`, which `OptimisticTransactionDB` shares
+  with `DB`, and `TransactionDB::create_cf`.
+  (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+- fix: opening a `DB`, `TransactionDB` or `OptimisticTransactionDB` with a
+  column family name that contains a NUL byte returns an error instead of
+  panicking. (woniush) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+- fix: the merge operator callbacks take a shared reference to the callback
+  instead of `&mut`, because RocksDB calls them from several threads at once.
+  (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
 
 ## 0.55.0 (2026-12-04)
 

@@ -22,7 +22,7 @@ use crate::{
     AsColumnFamilyRef, ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, Error,
     OptimisticTransactionDBOptions, OptimisticTransactionOptions, Options, ThreadMode, Transaction,
     WriteOptions,
-    db::{DBCommon, DBInner},
+    db::{DBCommon, DBInner, cf_descriptor_names},
     ffi,
     ffi_util::to_cpath,
     write_batch::WriteBatchWithTransaction,
@@ -252,10 +252,7 @@ impl<T: ThreadMode> OptimisticTransactionDB<T> {
             }
             // We need to store our CStrings in an intermediate vector
             // so that their pointers remain valid.
-            let c_cfs: Vec<CString> = cfs_v
-                .iter()
-                .map(|cf| CString::new(cf.name.as_bytes()).unwrap())
-                .collect();
+            let c_cfs = cf_descriptor_names(&cfs_v)?;
 
             let cfnames: Vec<_> = c_cfs.iter().map(|cf| cf.as_ptr()).collect();
 

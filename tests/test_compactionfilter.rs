@@ -56,3 +56,87 @@ fn compaction_filter_test() {
     rocksdb_other.compact_range(None::<&[u8]>, None::<&[u8]>);
     assert_eq!(&*rocksdb_other.get(b"%k").unwrap().unwrap(), b"secret");
 }
+
+/// One filter set on the options is shared by every compaction that uses them, and
+/// RocksDB runs those on several threads, so calls overlap. Opening two DBs from
+/// the same `Options` and compacting both at once forces that overlap. The filter
+/// waits inside its first call until the other thread is inside too, which can
+/// only happen if nothing serializes the calls.
+#[test]
+fn direct_filter_is_called_from_several_threads_at_once() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Overlap {
+        inside: usize,
+        overlapped: bool,
+        timed_out: bool,
+        calls: usize,
+    }
+
+    let state = Arc::new((Mutex::new(Overlap::default()), Condvar::new()));
+    let filter_state = Arc::clone(&state);
+
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.set_disable_auto_compactions(true);
+    // Room for both manual compactions to run at the same time.
+    opts.set_max_background_jobs(4);
+    opts.set_compaction_filter("overlap", move |_level: u32, key: &[u8], _value: &[u8]| {
+        let (lock, wake) = &*filter_state;
+        let mut s = lock.lock().unwrap();
+        s.calls += 1;
+        s.inside += 1;
+        if s.inside > 1 {
+            s.overlapped = true;
+            wake.notify_all();
+        }
+        if !s.overlapped && !s.timed_out {
+            let (guard, wait) = wake
+                .wait_timeout_while(s, Duration::from_secs(10), |s| !s.overlapped)
+                .unwrap();
+            s = guard;
+            s.timed_out = wait.timed_out();
+        }
+        s.inside -= 1;
+        if key == b"drop" {
+            CompactionDecision::Remove
+        } else {
+            CompactionDecision::Keep
+        }
+    });
+
+    let a_path = DBPath::new("_rust_rocksdb_direct_filter_overlap_a");
+    let b_path = DBPath::new("_rust_rocksdb_direct_filter_overlap_b");
+    let a = DB::open(&opts, &a_path).unwrap();
+    let b = DB::open(&opts, &b_path).unwrap();
+    for db in [&a, &b] {
+        db.put(b"keep", b"v").unwrap();
+        db.put(b"drop", b"v").unwrap();
+        db.flush().unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        for db in [&a, &b] {
+            scope.spawn(move || db.compact_range(None::<&[u8]>, None::<&[u8]>));
+        }
+    });
+
+    {
+        let s = state.0.lock().unwrap();
+        assert_eq!(
+            s.calls, 4,
+            "each DB should run its two keys through the filter"
+        );
+        assert!(
+            !s.timed_out,
+            "the two compactions never called the filter together"
+        );
+        assert!(s.overlapped);
+    }
+    for db in [&a, &b] {
+        assert_eq!(db.get(b"keep").unwrap().as_deref(), Some(&b"v"[..]));
+        assert_eq!(db.get(b"drop").unwrap(), None);
+    }
+}

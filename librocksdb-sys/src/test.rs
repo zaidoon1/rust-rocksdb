@@ -20,8 +20,8 @@ use std::str;
 
 use super::*;
 
-pub fn error_message(ptr: *const i8) -> String {
-    let c_str = unsafe { CStr::from_ptr(ptr as *const _) };
+pub fn error_message(ptr: *const c_char) -> String {
+    let c_str = unsafe { CStr::from_ptr(ptr) };
     let s = str::from_utf8(c_str.to_bytes()).unwrap().to_owned();
     unsafe {
         rocksdb_free(ptr as *mut c_void);
@@ -39,8 +39,12 @@ fn internal() {
         rocksdb_options_optimize_level_style_compaction(opts, 0);
         rocksdb_options_set_create_if_missing(opts, u8::from(true));
 
-        let rustpath = "_rust_rocksdb_internaltest";
-        let cpath = CString::new(rustpath).unwrap();
+        // The working directory is not always writable on CI, so use the temp dir.
+        let rustpath = std::env::temp_dir().join(format!(
+            "_rust_rocksdb_internaltest_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cpath = CString::new(rustpath.to_str().unwrap()).unwrap();
 
         let mut err: *mut c_char = ptr::null_mut();
         let err_ptr: *mut *mut c_char = &mut err;

@@ -114,3 +114,32 @@ fn assert_send_generic<T: Send>() {}
 fn assert_send() {
     assert_send_generic::<BackupEngine>();
 }
+
+// macOS filesystems reject names that are not valid UTF-8, so this only runs on
+// Linux, where a path is just bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_dir_keeps_non_utf8_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = DBPath::new("backup_dir_keeps_non_utf8_bytes");
+    let parent = tempfile::tempdir().unwrap();
+    let backup_dir = parent
+        .path()
+        .join(OsString::from_vec(b"backup-\xff".to_vec()));
+    let lossy_dir = parent.path().join("backup-\u{fffd}");
+
+    let db = DB::open_default(&path).unwrap();
+    db.put(b"k1", b"v1").unwrap();
+    let env = Env::new().unwrap();
+    let backup_opts = BackupEngineOptions::new(&backup_dir).unwrap();
+    let mut backup_engine = BackupEngine::open(&backup_opts, &env).unwrap();
+    backup_engine.create_new_backup(&db).unwrap();
+
+    assert!(
+        backup_dir.is_dir(),
+        "backup was not written to the exact path"
+    );
+    assert!(!lossy_dir.exists(), "backup went to the lossy UTF-8 path");
+}

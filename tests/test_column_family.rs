@@ -58,6 +58,36 @@ fn test_open_cf_descriptors_rejects_nul_name() {
 }
 
 #[test]
+fn transaction_dbs_reject_nul_in_cf_descriptor_names() {
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    let descriptors = || [ColumnFamilyDescriptor::new("bad\0name", Options::default())];
+
+    let path = DBPath::new("_rust_rocksdb_invalid_cf_name_txn");
+    let err = TransactionDB::<rust_rocksdb::SingleThreaded>::open_cf_descriptors(
+        &opts,
+        &TransactionDBOptions::default(),
+        &path,
+        descriptors(),
+    )
+    .map(drop)
+    .unwrap_err();
+    assert!(err.to_string().contains("NUL byte"), "{err}");
+
+    let path = DBPath::new("_rust_rocksdb_invalid_cf_name_otxn");
+    let err =
+        rust_rocksdb::OptimisticTransactionDB::<rust_rocksdb::SingleThreaded>::open_cf_descriptors(
+            &opts,
+            &path,
+            descriptors(),
+        )
+        .map(drop)
+        .unwrap_err();
+    assert!(err.to_string().contains("NUL byte"), "{err}");
+}
+
+#[test]
 fn test_column_family() {
     let n = DBPath::new("_rust_rocksdb_cftest");
 

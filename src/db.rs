@@ -1107,17 +1107,7 @@ impl<T: ThreadMode> DBWithThreadMode<T> {
             }
             // We need to store our CStrings in an intermediate vector
             // so that their pointers remain valid.
-            let c_cfs: Vec<CString> = cfs_v
-                .iter()
-                .map(|cf| {
-                    CString::new(cf.name.as_bytes()).map_err(|_| {
-                        Error::new(format!(
-                            "Invalid column family name {:?}: contains a NUL byte",
-                            cf.name
-                        ))
-                    })
-                })
-                .collect::<Result<_, _>>()?;
+            let c_cfs = cf_descriptor_names(&cfs_v)?;
 
             let cfnames: Vec<_> = c_cfs.iter().map(|cf| cf.as_ptr()).collect();
 
@@ -5941,6 +5931,24 @@ where
                 ))
             })?;
             Ok((name.to_owned(), cname))
+        })
+        .collect()
+}
+
+/// The descriptors' names as C strings, in order, for the open calls.
+///
+/// # Errors
+///
+/// Errors if a name contains an interior NUL byte.
+pub(crate) fn cf_descriptor_names(cfs: &[ColumnFamilyDescriptor]) -> Result<Vec<CString>, Error> {
+    cfs.iter()
+        .map(|cf| {
+            CString::new(cf.name.as_bytes()).map_err(|_| {
+                Error::new(format!(
+                    "Invalid column family name {:?}: contains a NUL byte",
+                    cf.name
+                ))
+            })
         })
         .collect()
 }

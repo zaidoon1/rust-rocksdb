@@ -35,7 +35,7 @@ use crate::{
     Transaction, TransactionDBOptions, TransactionOptions, WriteBatchWithTransaction, WriteOptions,
     batched_multi_get::{pinnable_batch, pinned_values, with_owned_key_slices},
     column_family::UnboundColumnFamily,
-    db::{DBAccess, convert_values},
+    db::{DBAccess, cf_descriptor_names, convert_values},
     db_options::OptionsMustOutliveDB,
     ffi,
     ffi_util::to_cpath,
@@ -324,10 +324,7 @@ impl<T: ThreadMode> TransactionDB<T> {
             }
             // We need to store our CStrings in an intermediate vector
             // so that their pointers remain valid.
-            let c_cfs: Vec<CString> = cfs_v
-                .iter()
-                .map(|cf| CString::new(cf.name.as_bytes()).unwrap())
-                .collect();
+            let c_cfs = cf_descriptor_names(&cfs_v)?;
 
             let cfnames: Vec<_> = c_cfs.iter().map(|cf| cf.as_ptr()).collect();
 

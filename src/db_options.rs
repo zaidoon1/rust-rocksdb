@@ -2746,11 +2746,14 @@ impl Options {
     /// If you take a snapshot of the database, only values written since the last
     /// snapshot will be passed through the compaction filter.
     ///
-    /// If multi-threaded compaction is used, `filter_fn` may be called multiple times
-    /// simultaneously.
+    /// RocksDB shares this one filter between every compaction and calls it from
+    /// several threads at once, which is why `filter_fn` has to be
+    /// `Fn + Send + Sync`. See [`CompactionFilterFn`] for what that rules out, and
+    /// use [`set_compaction_filter_factory`](Self::set_compaction_filter_factory)
+    /// for a filter that keeps state per compaction.
     pub fn set_compaction_filter<F>(&mut self, name: impl CStrLike, filter_fn: F)
     where
-        F: CompactionFilterFn + Send + 'static,
+        F: CompactionFilterFn + 'static,
     {
         let cb = Box::new(CompactionFilterCallback {
             name: name.into_c_string().unwrap(),
@@ -2761,7 +2764,7 @@ impl Options {
             let cf = ffi::rocksdb_compactionfilter_create(
                 Box::into_raw(cb).cast::<c_void>(),
                 Some(compaction_filter::destructor_callback::<CompactionFilterCallback<F>>),
-                Some(compaction_filter::filter_callback::<CompactionFilterCallback<F>>),
+                Some(compaction_filter::shared_filter_callback::<F>),
                 Some(compaction_filter::name_callback::<CompactionFilterCallback<F>>),
             );
             ffi::rocksdb_options_set_compaction_filter(self.inner, cf);

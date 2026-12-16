@@ -69,11 +69,55 @@ pub trait CompactionFilter {
 /// This function takes the level of compaction, the key, and the existing value
 /// and returns the decision about how to handle the Key-Value pair.
 ///
-/// See [Options::set_compaction_filter][set_compaction_filter] for more details
+/// RocksDB shares one filter set through
+/// [Options::set_compaction_filter][set_compaction_filter] between every
+/// compaction, and calls it from several threads at once when subcompactions or
+/// concurrent compactions run. So the function is `Fn + Send + Sync`: state it
+/// changes has to sit behind an atomic or a lock. For state that belongs to one
+/// compaction, use a [`CompactionFilterFactory`](crate::compaction_filter_factory::CompactionFilterFactory)
+/// instead, which hands each compaction its own filter.
+///
+/// A closure that mutates what it captures is refused:
+///
+/// ```compile_fail,E0525
+/// # use rust_rocksdb::{CompactionDecision, Options};
+/// let mut seen = 0_u64;
+/// let mut opts = Options::default();
+/// opts.set_compaction_filter("counter", move |_level: u32, _key: &[u8], _value: &[u8]| {
+///     seen += 1;
+///     CompactionDecision::Keep
+/// });
+/// ```
+///
+/// and so is one that captures something that is not `Sync`:
+///
+/// ```compile_fail,E0277
+/// # use rust_rocksdb::{CompactionDecision, Options};
+/// let seen = std::cell::Cell::new(0_u64);
+/// let mut opts = Options::default();
+/// opts.set_compaction_filter("counter", move |_level: u32, _key: &[u8], _value: &[u8]| {
+///     seen.set(seen.get() + 1);
+///     CompactionDecision::Keep
+/// });
+/// ```
+///
+/// An atomic works:
+///
+/// ```
+/// # use rust_rocksdb::{CompactionDecision, Options};
+/// use std::sync::atomic::{AtomicU64, Ordering};
+///
+/// let seen = AtomicU64::new(0);
+/// let mut opts = Options::default();
+/// opts.set_compaction_filter("counter", move |_level: u32, _key: &[u8], _value: &[u8]| {
+///     seen.fetch_add(1, Ordering::Relaxed);
+///     CompactionDecision::Keep
+/// });
+/// ```
 ///
 /// [set_compaction_filter]: ../struct.Options.html#method.set_compaction_filter
-pub trait CompactionFilterFn: FnMut(u32, &[u8], &[u8]) -> Decision {}
-impl<F> CompactionFilterFn for F where F: FnMut(u32, &[u8], &[u8]) -> Decision + Send + 'static {}
+pub trait CompactionFilterFn: Fn(u32, &[u8], &[u8]) -> Decision + Send + Sync {}
+impl<F> CompactionFilterFn for F where F: Fn(u32, &[u8], &[u8]) -> Decision + Send + Sync + 'static {}
 
 pub struct CompactionFilterCallback<F>
 where
@@ -130,22 +174,62 @@ where
     F: CompactionFilter,
 {
     unsafe {
-        use self::Decision::{Change, Keep, Remove};
-
+        // This crate only uses it for filters a factory created, and RocksDB keeps
+        // each of those on the one thread running its compaction, so nothing else
+        // holds a reference while this one is live.
         let cb = &mut *(raw_cb as *mut F);
         let key = slice::from_raw_parts(raw_key.cast::<u8>(), key_length);
         let oldval = slice::from_raw_parts(existing_value.cast::<u8>(), value_length);
         let result = cb.filter(level as u32, key, oldval);
-        match result {
-            Keep => 0,
-            Remove => 1,
-            Change(newval) => {
-                *new_value = newval.as_ptr().cast_mut().cast::<c_char>();
-                *new_value_length = newval.len() as size_t;
-                *value_changed = 1_u8;
-                0
-            }
-        }
+        write_decision(result, new_value, new_value_length, value_changed)
+    }
+}
+
+/// Filter callback for a [`CompactionFilterCallback`] set directly on the options,
+/// rather than made by a factory.
+///
+/// RocksDB shares such a filter between every compaction and can call it from
+/// several threads at once, so this only ever takes a shared reference. That is
+/// sound because `F` is `Fn + Sync`.
+pub(crate) unsafe extern "C" fn shared_filter_callback<F>(
+    raw_cb: *mut c_void,
+    level: c_int,
+    raw_key: *const c_char,
+    key_length: size_t,
+    existing_value: *const c_char,
+    value_length: size_t,
+    new_value: *mut *mut c_char,
+    new_value_length: *mut size_t,
+    value_changed: *mut c_uchar,
+) -> c_uchar
+where
+    F: CompactionFilterFn,
+{
+    unsafe {
+        let cb = &*(raw_cb.cast_const() as *const CompactionFilterCallback<F>);
+        let key = slice::from_raw_parts(raw_key.cast::<u8>(), key_length);
+        let oldval = slice::from_raw_parts(existing_value.cast::<u8>(), value_length);
+        let result = (cb.filter_fn)(level as u32, key, oldval);
+        write_decision(result, new_value, new_value_length, value_changed)
+    }
+}
+
+/// Turns a [`Decision`] into the C callback's return value and out parameters.
+unsafe fn write_decision(
+    decision: Decision,
+    new_value: *mut *mut c_char,
+    new_value_length: *mut size_t,
+    value_changed: *mut c_uchar,
+) -> c_uchar {
+    match decision {
+        Decision::Keep => 0,
+        Decision::Remove => 1,
+        Decision::Change(newval) => unsafe {
+            *new_value = newval.as_ptr().cast_mut().cast::<c_char>();
+            *new_value_length = newval.len() as size_t;
+            *value_changed = 1_u8;
+            0
+        },
     }
 }
 

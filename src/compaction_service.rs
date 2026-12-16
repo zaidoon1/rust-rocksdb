@@ -922,6 +922,11 @@ impl CompactionServiceOptionsOverride {
     /// RocksDB only asks the factory when this field is null
     /// (`compaction_job.cc:1452`).
     ///
+    /// The override is `Sync` and [`open_and_compact`] only borrows it, so a worker
+    /// can run several jobs with one override at once, and they all call this one
+    /// filter. That is why `filter_fn` has to be `Fn + Send + Sync`. See
+    /// [`CompactionFilterFn`].
+    ///
     /// # Errors
     ///
     /// Returns an error if `name` contains an interior NUL byte.
@@ -931,7 +936,7 @@ impl CompactionServiceOptionsOverride {
         filter_fn: F,
     ) -> Result<(), Error>
     where
-        F: CompactionFilterFn + Send + 'static,
+        F: CompactionFilterFn + 'static,
     {
         let name = name
             .into_c_string()
@@ -941,7 +946,7 @@ impl CompactionServiceOptionsOverride {
             ffi::rocksdb_compactionfilter_create(
                 Box::into_raw(callback).cast::<c_void>(),
                 Some(compaction_filter::destructor_callback::<CompactionFilterCallback<F>>),
-                Some(compaction_filter::filter_callback::<CompactionFilterCallback<F>>),
+                Some(compaction_filter::shared_filter_callback::<F>),
                 Some(compaction_filter::name_callback::<CompactionFilterCallback<F>>),
             )
         };

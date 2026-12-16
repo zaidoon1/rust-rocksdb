@@ -47,6 +47,39 @@
   instead of `&mut`, because RocksDB calls them from several threads at once.
   (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
 
+### Fixes
+
+- fix: `SstFileManager::set_delete_rate_bytes_per_second` is serialized.
+  RocksDB starts the delete scheduler's background thread without a lock, so
+  two threads setting a positive rate on a fresh manager could each start one,
+  and the process aborted. (Árni Dagur) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+- fix: `SstFileManager::set_max_trash_db_ratio` clamps a negative or NaN
+  ratio to 0. A debug build of a system RocksDB asserted on a negative one.
+  (Árni Dagur) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+- fix(unix): `BackupEngineOptions::new` keeps the raw bytes of a non-UTF-8
+  backup directory. It used to replace them with U+FFFD, so the backup went
+  to a different directory. (grandpig) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+- fix(librocksdb-sys): with the `jemalloc` feature, iOS, tvOS, watchOS and
+  visionOS builds no longer define `ROCKSDB_JEMALLOC` against the prefixed
+  jemalloc that `tikv-jemalloc-sys` builds there. The target list now matches
+  `tikv-jemalloc-sys` 0.7, which matches on `apple`. (isra113) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+- fix(librocksdb-sys): stop compiling `utilities/fault_injection_fs.cc`, a
+  test helper that the library only references when `NDEBUG` is unset. The
+  vendored build always sets it. (Oleksandr Anyshchenko) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+
+### New APIs
+
+- feat: add `SstFileManager::with_env`, which tracks files through the given
+  `Env` instead of the default one. (Árni Dagur) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+
+### Documentation
+
+- docs: document the `set_compression_options` and
+  `set_bottommost_compression_options` parameters, now named `window_bits`
+  instead of `w_bits`, and `TransactionOptions::set_skip_prepare`, and fix
+  some comment typos. (Val Lorentz, MozirDmitriy, caltechustc, solunolab,
+  colinaumaty) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+
 ## 0.55.0 (2026-12-04)
 
 This release moves the bundled RocksDB from 11.12.0 to 11.14.0 and wraps

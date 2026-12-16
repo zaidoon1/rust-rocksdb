@@ -5365,6 +5365,7 @@ impl<I: DBInner> DBCommon<SingleThreaded, I> {
         ttl: ColumnFamilyTtl,
     ) -> Result<(), Error> {
         let inner = self.create_inner_cf_handle_with_ttl(name.as_ref(), opts, ttl)?;
+        self.retain_outlive(opts);
         self.cfs
             .cfs
             .insert(name.as_ref().to_string(), ColumnFamily { inner });
@@ -5393,6 +5394,10 @@ impl<I: DBInner> DBCommon<SingleThreaded, I> {
     {
         let names = convert_cf_names(names)?;
         let created = self.create_inner_cf_handles(&names, opts);
+        // Families created before a failure exist too, so they need this as well.
+        if !created.handles.is_empty() {
+            self.retain_outlive(opts);
+        }
         for ((name, _), inner) in names.into_iter().zip(created.handles) {
             self.cfs.cfs.insert(name, ColumnFamily { inner });
         }
@@ -5425,6 +5430,7 @@ impl<I: DBInner> DBCommon<SingleThreaded, I> {
                 metadata.inner
             ))
         };
+        self.retain_outlive(options);
         self.cfs
             .cfs
             .insert(column_family_name.as_ref().into(), ColumnFamily { inner });
@@ -5502,6 +5508,7 @@ impl<I: DBInner> DBCommon<MultiThreaded, I> {
         // another caller who observed the handle as missing.
         let mut cfs = self.cfs.cfs.write();
         let inner = self.create_inner_cf_handle_with_ttl(name.as_ref(), opts, ttl)?;
+        self.retain_outlive(opts);
         cfs.insert(
             name.as_ref().to_string(),
             Arc::new(UnboundColumnFamily { inner }),
@@ -5529,6 +5536,10 @@ impl<I: DBInner> DBCommon<MultiThreaded, I> {
         // another caller who observed the handles as missing.
         let mut cfs = self.cfs.cfs.write();
         let created = self.create_inner_cf_handles(&names, opts);
+        // Families created before a failure exist too, so they need this as well.
+        if !created.handles.is_empty() {
+            self.retain_outlive(opts);
+        }
         for ((name, _), inner) in names.into_iter().zip(created.handles) {
             cfs.insert(name, Arc::new(UnboundColumnFamily { inner }));
         }
@@ -5563,6 +5574,7 @@ impl<I: DBInner> DBCommon<MultiThreaded, I> {
                 metadata.inner
             ))
         };
+        self.retain_outlive(options);
         cfs.insert(
             column_family_name.as_ref().to_string(),
             Arc::new(UnboundColumnFamily { inner }),

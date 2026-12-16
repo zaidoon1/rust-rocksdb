@@ -229,3 +229,231 @@ fn create_cf_with_ttl_is_refused_on_a_multi_threaded_db_without_ttl() {
         assert!(db.cf_handle("nope").is_none());
     }
 }
+
+/// Every way of adding a column family to an open DB hands the options to RocksDB,
+/// and the new family keeps raw pointers into them. These check that the DB keeps
+/// what those pointers reach alive after the caller drops the `Options`, and
+/// lets go of it when the DB closes.
+macro_rules! options_outlive_tests {
+    ($module:ident, $mode:ty) => {
+        mod $module {
+            use std::sync::Arc;
+            use std::time::Duration;
+
+            use rust_rocksdb::checkpoint::Checkpoint;
+            use rust_rocksdb::{
+                ColumnFamilyTtl, DBWithThreadMode, ImportColumnFamilyOptions, Options,
+            };
+
+            use super::util::DBPath;
+
+            type Db = DBWithThreadMode<$mode>;
+
+            /// Options whose comparator owns a clone of `marker`, so the marker's
+            /// strong count stays above 1 for as long as anything owns the comparator.
+            fn options_owning(marker: &Arc<()>) -> Options {
+                let mut opts = Options::default();
+                let owned = Arc::clone(marker);
+                opts.set_comparator(
+                    "outlive_marker",
+                    Box::new(move |a: &[u8], b: &[u8]| {
+                        let _owned = &owned;
+                        a.cmp(b)
+                    }),
+                );
+                opts
+            }
+
+            fn db_options() -> Options {
+                let mut opts = Options::default();
+                opts.create_if_missing(true);
+                opts
+            }
+
+            /// Writes, flushes and iterates `name`, which runs its comparator.
+            fn use_family(db: &Db, name: &str) {
+                let cf = db.cf_handle(name).unwrap();
+                db.put_cf(&cf, b"k1", b"v1").unwrap();
+                db.put_cf(&cf, b"k2", b"v2").unwrap();
+                db.flush_cf(&cf).unwrap();
+                let mut iter = db.raw_iterator_cf(&cf);
+                iter.seek_to_first();
+                assert!(iter.valid());
+            }
+
+            #[test]
+            fn create_cf_with_ttl_keeps_options_alive() {
+                let path = DBPath::new(concat!("_rust_rocksdb_outlive_ttl_", stringify!($module)));
+                let marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut db =
+                    Db::open_with_ttl(&db_options(), &path, Duration::from_secs(3600)).unwrap();
+
+                let opts = options_owning(&marker);
+                db.create_cf_with_ttl("cf", &opts, ColumnFamilyTtl::SameAsDb)
+                    .unwrap();
+                drop(opts);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    2,
+                    "the DB should own the comparator"
+                );
+
+                use_family(&db, "cf");
+                drop(db);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    1,
+                    "closing the DB should release it"
+                );
+            }
+
+            #[test]
+            fn create_cfs_keeps_options_alive() {
+                let path = DBPath::new(concat!("_rust_rocksdb_outlive_cfs_", stringify!($module)));
+                let marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut db = Db::open(&db_options(), &path).unwrap();
+
+                let opts = options_owning(&marker);
+                db.create_cfs(["a", "b"], &opts).unwrap();
+                drop(opts);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    2,
+                    "the DB should own the comparator"
+                );
+
+                use_family(&db, "a");
+                use_family(&db, "b");
+                drop(db);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    1,
+                    "closing the DB should release it"
+                );
+            }
+
+            #[test]
+            fn create_cfs_keeps_options_alive_after_a_partial_failure() {
+                let path = DBPath::new(concat!(
+                    "_rust_rocksdb_outlive_cfs_partial_",
+                    stringify!($module)
+                ));
+                let marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut db = Db::open(&db_options(), &path).unwrap();
+                db.create_cfs(["taken"], &Options::default()).unwrap();
+
+                // "fresh" is created before "taken" fails, and it stays.
+                let opts = options_owning(&marker);
+                db.create_cfs(["fresh", "taken"], &opts).unwrap_err();
+                drop(opts);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    2,
+                    "the family created before the failure still uses the comparator"
+                );
+
+                use_family(&db, "fresh");
+                drop(db);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    1,
+                    "closing the DB should release it"
+                );
+            }
+
+            #[test]
+            fn failed_creates_keep_nothing() {
+                let path = DBPath::new(concat!(
+                    "_rust_rocksdb_outlive_failed_",
+                    stringify!($module)
+                ));
+                let marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut db = Db::open(&db_options(), &path).unwrap();
+                db.create_cf("taken", &Options::default()).unwrap();
+
+                // Each of these fails without creating anything, so the DB has
+                // nothing to keep. A caller retrying a create in a loop would grow
+                // the DB's list otherwise.
+                let opts = options_owning(&marker);
+                db.create_cf("taken", &opts).unwrap_err();
+                db.create_cfs(["taken", "after"], &opts).unwrap_err();
+                db.create_cf_with_ttl("ttl", &opts, ColumnFamilyTtl::SameAsDb)
+                    .unwrap_err();
+                drop(opts);
+                assert_eq!(Arc::strong_count(&marker), 1);
+                assert!(db.cf_handle("after").is_none());
+            }
+
+            #[test]
+            fn create_column_family_with_import_keeps_options_alive() {
+                let source_path = DBPath::new(concat!(
+                    "_rust_rocksdb_outlive_import_source_",
+                    stringify!($module)
+                ));
+                let export_path = DBPath::new(concat!(
+                    "_rust_rocksdb_outlive_import_export_",
+                    stringify!($module)
+                ));
+                let dest_path = DBPath::new(concat!(
+                    "_rust_rocksdb_outlive_import_dest_",
+                    stringify!($module)
+                ));
+
+                let source_marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut source = Db::open(&db_options(), &source_path).unwrap();
+                source
+                    .create_cf("exported", &options_owning(&source_marker))
+                    .unwrap();
+                use_family(&source, "exported");
+                let metadata = {
+                    let cf = source.cf_handle("exported").unwrap();
+                    Checkpoint::new(&source)
+                        .unwrap()
+                        .export_column_family(&cf, &export_path)
+                        .unwrap()
+                };
+
+                let marker = Arc::new(());
+                #[allow(unused_mut)]
+                let mut dest = Db::open(&db_options(), &dest_path).unwrap();
+                let opts = options_owning(&marker);
+                dest.create_column_family_with_import(
+                    &opts,
+                    "imported",
+                    &ImportColumnFamilyOptions::default(),
+                    &metadata,
+                )
+                .unwrap();
+                drop(opts);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    2,
+                    "the DB should own the comparator"
+                );
+
+                {
+                    let cf = dest.cf_handle("imported").unwrap();
+                    assert_eq!(
+                        dest.get_cf(&cf, b"k1").unwrap().as_deref(),
+                        Some(&b"v1"[..])
+                    );
+                }
+                use_family(&dest, "imported");
+                drop(dest);
+                assert_eq!(
+                    Arc::strong_count(&marker),
+                    1,
+                    "closing the DB should release it"
+                );
+            }
+        }
+    };
+}
+
+options_outlive_tests!(outlive_single_threaded, rust_rocksdb::SingleThreaded);
+options_outlive_tests!(outlive_multi_threaded, rust_rocksdb::MultiThreaded);

@@ -27,6 +27,16 @@
 - breaking: `SliceTransform::inner` is `pub(crate)` now. Safe code could
   wrap the same raw handle twice and have it freed twice.
   (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
+- breaking: `ReadOptions` has a lifetime now, `ReadOptions<'a>`.
+  `set_snapshot` used to store a raw pointer to the snapshot without
+  borrowing it, so safe code could release the snapshot and keep reading or
+  iterating through options that still pointed at it. Now `set_snapshot`
+  borrows the snapshot for `'a`, and iterators made from the options carry
+  it. Options without a snapshot can be `ReadOptions<'static>`, which is what
+  a function that builds and returns default options needs to say.
+  `OwnedPrefixProber::with_opts` and `cf_with_opts` take
+  `ReadOptions<'static>`, since the prober can outlive any snapshot.
+  (Oleksandr Anyshchenko) ([#357](https://github.com/zaidoon1/rust-rocksdb/pull/357))
 
 ### Fixes
 

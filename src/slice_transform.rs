@@ -23,6 +23,16 @@ use crate::{ffi, ffi_util::CStrLike};
 /// to another. Its primary use-case is in configuring rocksdb
 /// to store prefix blooms by setting prefix_extractor in
 /// ColumnFamilyOptions.
+///
+/// The raw handle stays private, because two transforms sharing one handle
+/// would both free it:
+///
+/// ```compile_fail,E0616
+/// use rust_rocksdb::SliceTransform;
+///
+/// let transform = SliceTransform::create_fixed_prefix(3);
+/// let _raw = transform.inner;
+/// ```
 pub struct SliceTransform {
     // Not `pub`: a public `*mut` field is `Copy`, so safe code could install the same handle
     // into two `Options` and double-free it on drop. Keep it crate-private.

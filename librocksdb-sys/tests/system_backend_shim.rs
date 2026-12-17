@@ -285,6 +285,14 @@ fn run_unwinding_probe(compiler: &ShimCompiler) -> Probe {
     } else {
         extra.extend(["-o".into(), exe.clone().into()]);
     }
+    // Link the probe the way rustc linked this test. With `crt-static`, the
+    // default on musl, the test binary needs no dynamic loader, but a cross
+    // g++ links dynamically against the target's loader, which the machine
+    // running the test may not have. Exec then fails with ENOENT. On MSVC,
+    // `crt-static` picks the CRT instead, and cl.exe has no `-static`.
+    if cfg!(target_feature = "crt-static") && !cfg!(target_env = "msvc") {
+        extra.push("-static".into());
+    }
     let probe = match compiler.run(&dir, &extra) {
         Ok(()) => Probe::Ran(Command::new(&exe).status().unwrap()),
         Err(diagnostics) => Probe::DidNotBuild(diagnostics),

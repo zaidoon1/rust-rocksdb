@@ -25,8 +25,8 @@ env:
 jobs:
   musl-32-bit:
     name: ${{ matrix.target }}
-    # Pinned for `clang-18`/`llvm-18-dev`: bindgen links libclang on the host,
-    # and the step below asks `llvm-config-18` where it is.
+    # Pinned because this image ships `clang-18` and `llvm-18-dev`, which give
+    # bindgen the libclang it loads on the host.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -65,10 +65,31 @@ jobs:
           cache-key: ${{ steps.image.outputs.id }}-${{ env.TARGET }}-${{ env.XTOOLS_RELEASE }}
           cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: Install LLVM 18
+      # bindgen loads libclang at run time, which accepts a versioned name such
+      # as `libclang.so.1`. The image already has one, so apt only runs if an
+      # image update removes it.
+      - name: Set up LLVM 18
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 libclang-18-dev llvm-18-dev
+          set -euo pipefail
+          find_libclang() {
+            command -v llvm-config-18 > /dev/null || return 1
+            local dir
+            dir="$(llvm-config-18 --libdir)"
+            # Names clang-sys loads, such as libclang.so.1 or libclang-18.so.18.
+            compgen -G "$dir/libclang.so*" > /dev/null \
+              || compgen -G "$dir/libclang-[0-9]*.so*" > /dev/null \
+              || return 1
+            echo "$dir"
+          }
+          if ! libclang_dir="$(find_libclang)"; then
+            sudo apt-get update
+            sudo apt-get install -y clang-18 libclang-18-dev llvm-18-dev
+            if ! libclang_dir="$(find_libclang)"; then
+              echo "::error::libclang not found in $(llvm-config-18 --libdir)"
+              exit 1
+            fi
+          fi
+          echo "LIBCLANG_PATH=$libclang_dir" | tee -a "$GITHUB_ENV"
 
       # The archive is checked against the digest pinned above, so swapping it
       # out upstream needs a reviewed change here.
@@ -120,13 +141,6 @@ jobs:
             # bindgen runs on the host, so point libclang at the musl headers.
             echo "BINDGEN_EXTRA_CLANG_ARGS_${target_env}=--sysroot=$SYSROOT -I$INC --target=$TARGET"
           } >> "$GITHUB_ENV"
-
-          libclang_dir="$(llvm-config-18 --libdir)"
-          if [ ! -f "$libclang_dir/libclang.so" ]; then
-            echo "::error::libclang.so not found in $libclang_dir"
-            exit 1
-          fi
-          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
 
       - name: Verify toolchain
         run: |

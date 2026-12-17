@@ -485,9 +485,11 @@ pub struct DBCommon<T: ThreadMode, D: DBInner> {
     path: PathBuf,
     /// Objects that options handed to RocksDB still point at, such as a comparator
     /// or a compaction filter. They have to live until the DB is closed, so this
-    /// holds the open-time options' share and gains one entry per created column
-    /// family. Entries are never removed, because RocksDB can keep using a dropped
-    /// family's options until its last reference goes away.
+    /// holds the open-time options' share. Creating a column family adds an entry
+    /// for its options' objects, unless they hold none or an entry with exactly
+    /// the same objects is already here. Entries are never removed, because
+    /// RocksDB can keep using a dropped family's options until its last reference
+    /// goes away.
     outlive: Mutex<Vec<OptionsMustOutliveDB>>,
     /// The TTL this DB was opened with, if it was opened with one.
     ///
@@ -3082,7 +3084,7 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
     /// pointers into the options' comparator, compaction filter and so on, and the
     /// caller is free to drop the `Options` right after.
     fn retain_outlive(&self, opts: &Options) {
-        self.outlive.lock().push(opts.outlive.clone());
+        opts.outlive.retain_in(&mut self.outlive.lock());
     }
 
     fn create_inner_cf_handle(
@@ -6088,7 +6090,34 @@ pub(crate) fn convert_values(
 mod tests {
     use std::sync::Arc;
 
-    use crate::{ColumnFamilyDescriptor, DB, Options, OwnedPrefixProber, ffi};
+    use crate::{
+        ColumnFamilyDescriptor, DB, DBWithThreadMode, Options, OwnedPrefixProber, SingleThreaded,
+        ffi,
+    };
+
+    /// Creating and dropping column families in a loop must not grow what the DB
+    /// keeps alive until it closes.
+    #[test]
+    fn column_family_churn_does_not_grow_the_outlive_list() {
+        let dir = tempfile::Builder::new()
+            .prefix("rocksdb-outlive-churn")
+            .tempdir()
+            .unwrap();
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        let mut db = DBWithThreadMode::<SingleThreaded>::open(&opts, dir.path()).unwrap();
+        let at_open = db.outlive.lock().len();
+
+        let mut with_comparator = Options::default();
+        with_comparator.set_comparator("churn", Box::new(|a: &[u8], b: &[u8]| a.cmp(b)));
+        for _ in 0..3 {
+            db.create_cf("plain", &Options::default()).unwrap();
+            db.drop_cf("plain").unwrap();
+            db.create_cf("sorted", &with_comparator).unwrap();
+            db.drop_cf("sorted").unwrap();
+        }
+        assert_eq!(db.outlive.lock().len(), at_open + 1);
+    }
 
     /// Probers built without caller-supplied options borrow one options object
     /// instead of allocating a C++ `ReadOptions` each. All of them are kept

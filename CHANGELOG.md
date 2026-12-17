@@ -36,7 +36,9 @@
   while the new family still used them. This covers every create path:
   `create_cf`, `create_cf_with_ttl`, `create_cfs` and
   `create_column_family_with_import`, which `OptimisticTransactionDB` shares
-  with `DB`, and `TransactionDB::create_cf`.
+  with `DB`, and `TransactionDB::create_cf`. The DB keeps each distinct set
+  of these objects once, so creating and dropping column families in a loop
+  does not grow what it holds.
   (fairfairfair-210) ([#356](https://github.com/zaidoon1/rust-rocksdb/pull/356))
 - fix: opening a `DB`, `TransactionDB` or `OptimisticTransactionDB` with a
   column family name that contains a NUL byte returns an error instead of

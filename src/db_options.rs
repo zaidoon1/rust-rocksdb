@@ -100,6 +100,82 @@ impl OptionsMustOutliveDB {
             wal_filter: self.wal_filter.clone(),
         }
     }
+
+    /// Adds a copy of these objects to `kept`, the list a DB holds until it
+    /// closes. Nothing is added when these options hold no objects, or when an
+    /// entry in `kept` holds exactly the same ones.
+    ///
+    /// Options that hold nothing, such as `Options::default()`, need no entry,
+    /// and one `Options` reused for many column families needs only one. A copy
+    /// per create would grow the list for as long as the DB stays open, without
+    /// bound for a DB that keeps creating and dropping column families.
+    pub(crate) fn retain_in(&self, kept: &mut Vec<OptionsMustOutliveDB>) {
+        if self.holds_same_objects(&Self::default())
+            || kept.iter().any(|entry| entry.holds_same_objects(self))
+        {
+            return;
+        }
+        kept.push(self.clone());
+    }
+
+    /// Whether both hold exactly the same objects, compared by identity.
+    fn holds_same_objects(&self, other: &Self) -> bool {
+        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        fn block_cache(
+            block_based: Option<&BlockBasedOptionsMustOutliveDB>,
+        ) -> Option<&Arc<crate::cache::CacheWrapper>> {
+            let BlockBasedOptionsMustOutliveDB { block_cache } = block_based?;
+            block_cache.as_ref().map(|cache| &cache.0)
+        }
+        // Destructured in full, so a new field does not compile until it is
+        // compared here. Leaving one out would let `retain_in` skip an object a
+        // column family still points at.
+        let Self {
+            env,
+            row_cache,
+            blob_cache,
+            block_based,
+            write_buffer_manager,
+            sst_file_manager,
+            log_callback,
+            comparator,
+            compaction_filter,
+            logger_callback,
+            wal_filter,
+        } = self;
+        same(env.as_ref().map(|e| &e.0), other.env.as_ref().map(|e| &e.0))
+            && same(
+                row_cache.as_ref().map(|c| &c.0),
+                other.row_cache.as_ref().map(|c| &c.0),
+            )
+            && same(
+                blob_cache.as_ref().map(|c| &c.0),
+                other.blob_cache.as_ref().map(|c| &c.0),
+            )
+            && same(
+                block_cache(block_based.as_ref()),
+                block_cache(other.block_based.as_ref()),
+            )
+            && same(
+                write_buffer_manager.as_ref().map(|w| &w.0),
+                other.write_buffer_manager.as_ref().map(|w| &w.0),
+            )
+            && same(
+                sst_file_manager.as_ref().map(|s| &s.0),
+                other.sst_file_manager.as_ref().map(|s| &s.0),
+            )
+            && same(log_callback.as_ref(), other.log_callback.as_ref())
+            && same(comparator.as_ref(), other.comparator.as_ref())
+            && same(compaction_filter.as_ref(), other.compaction_filter.as_ref())
+            && same(logger_callback.as_ref(), other.logger_callback.as_ref())
+            && same(wal_filter.as_ref(), other.wal_filter.as_ref())
+    }
 }
 
 /// Stores a `rocksdb_compactionfilter_t` and destroys it when dropped.
@@ -11132,7 +11208,46 @@ unsafe extern "C" fn logger_callback(
 mod tests {
     use crate::cache::Cache;
     use crate::db_options::{DBCompactionPri, InfoLogger, WriteBufferManager};
-    use crate::{MemtableFactory, Options};
+    use crate::{BlockBasedOptions, MemtableFactory, Options};
+
+    fn with_comparator() -> Options {
+        let mut opts = Options::default();
+        opts.set_comparator("retain_in_test", Box::new(|a: &[u8], b: &[u8]| a.cmp(b)));
+        opts
+    }
+
+    /// A DB keeps one entry per distinct set of objects, and none for options
+    /// that hold nothing.
+    #[test]
+    fn retain_in_keeps_each_set_of_objects_once() {
+        let mut kept = Vec::new();
+        Options::default().outlive.retain_in(&mut kept);
+        let mut block_based_without_cache = Options::default();
+        block_based_without_cache.set_block_based_table_factory(&BlockBasedOptions::default());
+        block_based_without_cache.outlive.retain_in(&mut kept);
+        assert_eq!(kept.len(), 0, "these options hold nothing to keep");
+
+        // The same options reused, or cloned, share their objects.
+        let opts = with_comparator();
+        opts.outlive.retain_in(&mut kept);
+        opts.outlive.retain_in(&mut kept);
+        opts.clone().outlive.retain_in(&mut kept);
+        assert_eq!(kept.len(), 1);
+
+        // Different objects, or the same ones plus another, need an entry.
+        with_comparator().outlive.retain_in(&mut kept);
+        assert_eq!(kept.len(), 2);
+        let mut plus_row_cache = opts.clone();
+        plus_row_cache.set_row_cache(&Cache::new_lru_cache(1 << 20));
+        plus_row_cache.outlive.retain_in(&mut kept);
+        assert_eq!(kept.len(), 3);
+        let mut plus_block_cache = opts.clone();
+        let mut block_based = BlockBasedOptions::default();
+        block_based.set_block_cache(&Cache::new_lru_cache(1 << 20));
+        plus_block_cache.set_block_based_table_factory(&block_based);
+        plus_block_cache.outlive.retain_in(&mut kept);
+        assert_eq!(kept.len(), 4);
+    }
 
     /// `set_prefix_range_in_place` is an allocation-free reimplementation of
     /// `set_iterate_range(PrefixRange(..))`. It has to produce byte-identical

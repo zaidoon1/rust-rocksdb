@@ -376,8 +376,7 @@ macro_rules! options_outlive_tests {
                 db.create_cf("taken", &Options::default()).unwrap();
 
                 // Each of these fails without creating anything, so the DB has
-                // nothing to keep. A caller retrying a create in a loop would grow
-                // the DB's list otherwise.
+                // nothing to keep.
                 let opts = options_owning(&marker);
                 db.create_cf("taken", &opts).unwrap_err();
                 db.create_cfs(["taken", "after"], &opts).unwrap_err();

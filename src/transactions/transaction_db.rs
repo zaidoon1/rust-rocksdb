@@ -116,8 +116,9 @@ pub struct TransactionDB<T: ThreadMode = DefaultThreadMode> {
     // prepared 2pc transactions.
     prepared: Mutex<Vec<*mut rocksdb_transaction_t>>,
     /// Objects that options handed to RocksDB still point at. Holds the open-time
-    /// options' share and gains one entry per created column family, and is only
-    /// dropped after the DB is closed. See the field of the same name on `DBCommon`.
+    /// options' share plus one entry per distinct set of objects that created
+    /// column families' options hold, and is only dropped after the DB is closed.
+    /// See the field of the same name on `DBCommon`.
     outlive: parking_lot::Mutex<Vec<OptionsMustOutliveDB>>,
 }
 
@@ -425,7 +426,7 @@ impl<T: ThreadMode> TransactionDB<T> {
     /// Keeps what `opts` handed to RocksDB alive until the DB is closed. Call it
     /// once a column family was created from `opts`.
     fn retain_outlive(&self, opts: &Options) {
-        self.outlive.lock().push(opts.outlive.clone());
+        opts.outlive.retain_in(&mut self.outlive.lock());
     }
 
     fn create_inner_cf_handle(
@@ -1577,5 +1578,39 @@ impl<T: ThreadMode> Drop for TransactionDB<T> {
             }
             ffi::rocksdb_transactiondb_close(self.inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Options, SingleThreaded, TransactionDB, TransactionDBOptions};
+
+    /// Creating and dropping column families in a loop must not grow what the DB
+    /// keeps alive until it closes.
+    #[test]
+    fn column_family_churn_does_not_grow_the_outlive_list() {
+        let dir = tempfile::Builder::new()
+            .prefix("rocksdb-txn-outlive-churn")
+            .tempdir()
+            .unwrap();
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        let mut db = TransactionDB::<SingleThreaded>::open(
+            &opts,
+            &TransactionDBOptions::default(),
+            dir.path(),
+        )
+        .unwrap();
+        let at_open = db.outlive.lock().len();
+
+        let mut with_comparator = Options::default();
+        with_comparator.set_comparator("churn", Box::new(|a: &[u8], b: &[u8]| a.cmp(b)));
+        for _ in 0..3 {
+            db.create_cf("plain", &Options::default()).unwrap();
+            db.drop_cf("plain").unwrap();
+            db.create_cf("sorted", &with_comparator).unwrap();
+            db.drop_cf("sorted").unwrap();
+        }
+        assert_eq!(db.outlive.lock().len(), at_open + 1);
     }
 }

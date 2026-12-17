@@ -215,6 +215,11 @@ where
 }
 
 /// Turns a [`Decision`] into the C callback's return value and out parameters.
+///
+/// This runs once per key a compaction sees, from callbacks that are generic and
+/// so compiled in the caller's crate. `#[inline]` lets them inline it there
+/// without LTO.
+#[inline]
 unsafe fn write_decision(
     decision: Decision,
     new_value: *mut *mut c_char,

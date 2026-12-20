@@ -1029,7 +1029,7 @@ fn test_crc32_build() {
 
     // Verify that the RocksDB reported architecture matches this test
     // this may fail if RocksDB changes its string formatting
-    let expected_arch = if cfg!(target_arch = "x86_64") {
+    let expected_arch = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
         "x86".to_string()
     } else if cfg!(all(target_arch = "aarch64", not(target_env = "msvc"))) {
         // Always "Arm64" on non-MSVC aarch64: build.rs pins

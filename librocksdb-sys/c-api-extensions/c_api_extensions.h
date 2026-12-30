@@ -203,6 +203,8 @@ extern ROCKSDB_LIBRARY_API unsigned char rust_rocksdb_status_get_severity(
     rust_rocksdb_status_t*);
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_status_reset(
     rust_rocksdb_status_t*);
+extern ROCKSDB_LIBRARY_API void rust_rocksdb_status_set_aborted(
+    rust_rocksdb_status_t* status, const char* msg, size_t msg_len);
 extern ROCKSDB_LIBRARY_API void rust_rocksdb_background_error_recovery_info_old_bg_error(
     const rust_rocksdb_background_error_recovery_info_t*, char**);
 extern ROCKSDB_LIBRARY_API unsigned char
@@ -291,6 +293,108 @@ rust_rocksdb_snapshot_try_get_sequence_number(const rocksdb_snapshot_t*,
  * ------------------------------------------------------------------------- */
 extern ROCKSDB_LIBRARY_API unsigned char rust_rocksdb_iter_prepare_value(
     rocksdb_iterator_t*);
+
+/* -------------------------------------------------------------------------
+ * TablePropertiesCollectorFactory and DB table properties queries
+ *
+ * RocksDB's C API exposes `rocksdb_table_properties_t` getters and
+ * `rocksdb_options_add_table_properties_collector_factory`, but provides no
+ * constructor for custom `TablePropertiesCollectorFactory` implementations and
+ * no C wrappers for `DB::GetPropertiesOfAllTables` or
+ * `DB::GetPropertiesOfTablesInRange`.
+ * ------------------------------------------------------------------------- */
+typedef struct rust_rocksdb_table_properties_collector_factory_t
+    rust_rocksdb_table_properties_collector_factory_t;
+typedef struct rust_rocksdb_table_properties_sink_t
+    rust_rocksdb_table_properties_sink_t;
+typedef struct rust_rocksdb_table_properties_collection_t
+    rust_rocksdb_table_properties_collection_t;
+
+typedef struct rust_rocksdb_table_properties_collector_context_t {
+  uint32_t column_family_id;
+  int level_at_creation;
+  int num_levels;
+} rust_rocksdb_table_properties_collector_context_t;
+
+extern ROCKSDB_LIBRARY_API void rust_rocksdb_table_properties_sink_add(
+    rust_rocksdb_table_properties_sink_t* sink, const char* key,
+    size_t key_len, const char* value, size_t value_len);
+
+typedef void* (*rust_rocksdb_tpc_factory_create_collector_cb)(
+    void* state,
+    const rust_rocksdb_table_properties_collector_context_t* context);
+typedef const char* (*rust_rocksdb_tpc_factory_name_cb)(void* state);
+typedef void (*rust_rocksdb_tpc_add_user_key_cb)(
+    void* state, const char* key, size_t key_len, const char* value,
+    size_t value_len, uint32_t entry_type, uint64_t seq, uint64_t file_size,
+    rust_rocksdb_status_t* status);
+typedef void (*rust_rocksdb_tpc_finish_cb)(
+    void* state, rust_rocksdb_table_properties_sink_t* sink,
+    rust_rocksdb_status_t* status);
+typedef void (*rust_rocksdb_tpc_readable_properties_cb)(
+    void* state, rust_rocksdb_table_properties_sink_t* sink);
+typedef unsigned char (*rust_rocksdb_tpc_need_compact_cb)(void* state);
+typedef const char* (*rust_rocksdb_tpc_name_cb)(void* state);
+
+/* Returns NULL on allocation failure without invoking `destructor`. */
+extern ROCKSDB_LIBRARY_API rust_rocksdb_table_properties_collector_factory_t*
+rust_rocksdb_table_properties_collector_factory_create(
+    void* state, void (*destructor)(void*),
+    rust_rocksdb_tpc_factory_create_collector_cb create_collector,
+    rust_rocksdb_tpc_factory_name_cb name,
+    void (*collector_destructor)(void*),
+    rust_rocksdb_tpc_add_user_key_cb collector_add_user_key,
+    rust_rocksdb_tpc_finish_cb collector_finish,
+    rust_rocksdb_tpc_readable_properties_cb collector_readable_properties,
+    rust_rocksdb_tpc_need_compact_cb collector_need_compact,
+    rust_rocksdb_tpc_name_cb collector_name);
+
+extern ROCKSDB_LIBRARY_API void
+rust_rocksdb_table_properties_collector_factory_destroy(
+    rust_rocksdb_table_properties_collector_factory_t* factory);
+
+/* Appends a shared reference to `factory` into `opt`. The caller still owns
+   `factory` and must release it with
+   `rust_rocksdb_table_properties_collector_factory_destroy`. */
+extern ROCKSDB_LIBRARY_API void
+rust_rocksdb_options_add_table_properties_collector_factory(
+    rocksdb_options_t* opt,
+    rust_rocksdb_table_properties_collector_factory_t* factory);
+
+/* A null `column_family` selects the default column family. */
+extern ROCKSDB_LIBRARY_API rust_rocksdb_table_properties_collection_t*
+rust_rocksdb_get_properties_of_all_tables(
+    rocksdb_t* db, rocksdb_column_family_handle_t* column_family,
+    char** errptr);
+
+/* A null `column_family` selects the default column family. */
+extern ROCKSDB_LIBRARY_API rust_rocksdb_table_properties_collection_t*
+rust_rocksdb_get_properties_of_tables_in_range(
+    rocksdb_t* db, rocksdb_column_family_handle_t* column_family,
+    size_t num_ranges, const char* const* start_keys,
+    const size_t* start_key_lens, const char* const* limit_keys,
+    const size_t* limit_key_lens, char** errptr);
+
+extern ROCKSDB_LIBRARY_API size_t
+rust_rocksdb_table_properties_collection_len(
+    const rust_rocksdb_table_properties_collection_t* collection);
+
+/* Returned pointer borrows from `collection` and stays valid until
+   `rust_rocksdb_table_properties_collection_destroy`. */
+extern ROCKSDB_LIBRARY_API const char*
+rust_rocksdb_table_properties_collection_name_at(
+    const rust_rocksdb_table_properties_collection_t* collection, size_t index,
+    size_t* name_len);
+
+/* Returned pointer borrows from `collection` and stays valid until
+   `rust_rocksdb_table_properties_collection_destroy`. */
+extern ROCKSDB_LIBRARY_API const rocksdb_table_properties_t*
+rust_rocksdb_table_properties_collection_properties_at(
+    const rust_rocksdb_table_properties_collection_t* collection, size_t index);
+
+extern ROCKSDB_LIBRARY_API void
+rust_rocksdb_table_properties_collection_destroy(
+    rust_rocksdb_table_properties_collection_t* collection);
 
 #ifdef __cplusplus
 }

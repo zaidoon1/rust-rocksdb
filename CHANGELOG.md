@@ -81,6 +81,11 @@
 
 - feat: add `SstFileManager::with_env`, which tracks files through the given
   `Env` instead of the default one. (Árni Dagur) ([#355](https://github.com/zaidoon1/rust-rocksdb/pull/355))
+- feat: add `TablePropertiesCollector`, `TablePropertiesCollectorFactory`,
+  `TablePropertiesCollectorContext`, `TablePropertiesEntryType`,
+  `TablePropertiesCollection`, `Options::add_table_properties_collector_factory`,
+  `DBCommon::get_properties_of_all_tables(_cf)`, and
+  `DBCommon::get_properties_of_tables_in_range(_cf)`.
 
 ### Documentation
 

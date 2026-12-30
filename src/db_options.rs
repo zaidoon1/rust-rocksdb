@@ -51,6 +51,7 @@ use crate::{
     },
     slice_transform::SliceTransform,
     statistics::Ticker,
+    table_properties::{self, TablePropertiesCollectorFactory},
 };
 
 // must be Send and Sync because it will be called by RocksDB from different threads
@@ -2961,6 +2962,31 @@ impl Options {
         // on, so the caller's handle is free to drop at any time.
         unsafe {
             ffi::rocksdb_options_set_sst_partitioner_factory(self.inner, factory.as_ptr());
+        }
+    }
+
+    /// Registers a custom [`TablePropertiesCollectorFactory`] to collect
+    /// user-defined properties for every SST file written with these options.
+    ///
+    /// Multiple factories may be added; RocksDB invokes all of them when
+    /// building SST files. The factory is stored behind a `std::shared_ptr`
+    /// inside RocksDB's `Options`, so cloning `Options` or dropping it after
+    /// opening a DB keeps the factory alive until every `Options` and DB
+    /// referencing it has been dropped.
+    ///
+    /// RocksDB may invoke [`TablePropertiesCollectorFactory::create`]
+    /// concurrently from multiple flush and compaction threads.
+    pub fn add_table_properties_collector_factory<F>(&mut self, factory: F)
+    where
+        F: TablePropertiesCollectorFactory + Send + Sync + 'static,
+    {
+        let raw_factory = table_properties::create_collector_factory(factory);
+        unsafe {
+            ffi::rust_rocksdb_options_add_table_properties_collector_factory(
+                self.inner,
+                raw_factory.as_ptr(),
+            );
+            ffi::rust_rocksdb_table_properties_collector_factory_destroy(raw_factory.as_ptr());
         }
     }
 

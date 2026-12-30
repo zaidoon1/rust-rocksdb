@@ -186,7 +186,11 @@ pub use crate::{
     sst_file_manager::SstFileManager,
     sst_file_writer::SstFileWriter,
     sst_partitioner::SstPartitionerFactory,
-    table_properties::TableProperties,
+    table_properties::{
+        TableProperties, TablePropertiesCollection, TablePropertiesCollectionIter,
+        TablePropertiesCollector, TablePropertiesCollectorContext, TablePropertiesCollectorFactory,
+        TablePropertiesEntryType,
+    },
     trace::{
         BlockCacheTraceOptions, BlockCacheTraceWriterOptions, ReplayOptions, Replayer, TraceFilter,
         TraceOptions, TraceReader,
@@ -346,7 +350,7 @@ mod test {
     use super::{
         BlockBasedOptions, BoundColumnFamily, ColumnFamily, ColumnFamilyDescriptor, DB, DBIterator,
         DBRawIterator, IngestExternalFileOptions, Options, PlainTableFactoryOptions, ReadOptions,
-        Snapshot, SstFileWriter, WriteBatch, WriteOptions,
+        Snapshot, SstFileWriter, TablePropertiesCollection, WriteBatch, WriteOptions,
         column_family::UnboundColumnFamily,
         env::{Env, EnvWrapper},
     };
@@ -388,6 +392,7 @@ mod test {
         is_send::<TransactionOptions>();
         is_send::<WriteBufferManager>();
         is_send::<WriteBufferManagerWrapper>();
+        is_send::<TablePropertiesCollection>();
     }
 
     #[test]
@@ -421,5 +426,6 @@ mod test {
         is_sync::<TransactionOptions>();
         is_sync::<WriteBufferManager>();
         is_sync::<WriteBufferManagerWrapper>();
+        is_sync::<TablePropertiesCollection>();
     }
 }

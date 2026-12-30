@@ -22,7 +22,7 @@ use std::iter;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::slice;
 use std::str;
 use std::sync::{Arc, LazyLock};
@@ -56,6 +56,7 @@ use crate::{
         ColumnFamilyMetaDataOptions, LevelMetaData, LiveFilesStorageInfo,
         LiveFilesStorageInfoOptions, levels_from_cf_metadata_owned,
     },
+    table_properties::TablePropertiesCollection,
     trace::{BlockCacheTraceOptions, BlockCacheTraceWriterOptions, Replayer, TraceOptions},
     wal::{OwnedWalFile, WalFiles},
 };
@@ -4638,6 +4639,100 @@ impl<T: ThreadMode, D: DBInner> DBCommon<T, D> {
             );
         }
         args.finish(err)
+    }
+
+    /// Returns the table properties of all SST files in the default column
+    /// family.
+    ///
+    /// Wraps `DB::GetPropertiesOfAllTables`.
+    pub fn get_properties_of_all_tables(&self) -> Result<TablePropertiesCollection, Error> {
+        self.get_properties_of_all_tables_cfopt(None::<&ColumnFamily>)
+    }
+
+    /// Returns the table properties of all SST files in the given column
+    /// family.
+    ///
+    /// Wraps `DB::GetPropertiesOfAllTables`.
+    pub fn get_properties_of_all_tables_cf(
+        &self,
+        cf: &impl AsColumnFamilyRef,
+    ) -> Result<TablePropertiesCollection, Error> {
+        self.get_properties_of_all_tables_cfopt(Some(cf))
+    }
+
+    fn get_properties_of_all_tables_cfopt(
+        &self,
+        cf: Option<&impl AsColumnFamilyRef>,
+    ) -> Result<TablePropertiesCollection, Error> {
+        let cf_ptr = cf.map_or(ptr::null_mut(), AsColumnFamilyRef::inner);
+        let raw = unsafe {
+            ffi_try!(ffi::rust_rocksdb_get_properties_of_all_tables(
+                self.inner.inner(),
+                cf_ptr,
+            ))
+        };
+        let inner = NonNull::new(raw)
+            .ok_or_else(|| Error::new("failed to allocate table properties collection".into()))?;
+        Ok(unsafe { TablePropertiesCollection::from_raw(inner) })
+    }
+
+    /// Returns the table properties of SST files in the default column family
+    /// whose key ranges overlap any of `ranges`.
+    ///
+    /// Note that RocksDB's `DB::GetPropertiesOfTablesInRange` matches tables
+    /// overlapping `[start_key, end_key]` inclusively on both ends.
+    ///
+    /// Wraps `DB::GetPropertiesOfTablesInRange`.
+    pub fn get_properties_of_tables_in_range(
+        &self,
+        ranges: &[Range],
+    ) -> Result<TablePropertiesCollection, Error> {
+        self.get_properties_of_tables_in_range_cfopt(None::<&ColumnFamily>, ranges)
+    }
+
+    /// Like [`Self::get_properties_of_tables_in_range`], for a specific column
+    /// family.
+    ///
+    /// Wraps `DB::GetPropertiesOfTablesInRange`.
+    pub fn get_properties_of_tables_in_range_cf(
+        &self,
+        cf: &impl AsColumnFamilyRef,
+        ranges: &[Range],
+    ) -> Result<TablePropertiesCollection, Error> {
+        self.get_properties_of_tables_in_range_cfopt(Some(cf), ranges)
+    }
+
+    fn get_properties_of_tables_in_range_cfopt(
+        &self,
+        cf: Option<&impl AsColumnFamilyRef>,
+        ranges: &[Range],
+    ) -> Result<TablePropertiesCollection, Error> {
+        let cf_ptr = cf.map_or(ptr::null_mut(), AsColumnFamilyRef::inner);
+        let start_keys: Vec<*const c_char> = ranges
+            .iter()
+            .map(|r| r.start_key.as_ptr().cast::<c_char>())
+            .collect();
+        let start_key_lens: Vec<usize> = ranges.iter().map(|r| r.start_key.len()).collect();
+        let limit_keys: Vec<*const c_char> = ranges
+            .iter()
+            .map(|r| r.end_key.as_ptr().cast::<c_char>())
+            .collect();
+        let limit_key_lens: Vec<usize> = ranges.iter().map(|r| r.end_key.len()).collect();
+
+        let raw = unsafe {
+            ffi_try!(ffi::rust_rocksdb_get_properties_of_tables_in_range(
+                self.inner.inner(),
+                cf_ptr,
+                ranges.len(),
+                start_keys.as_ptr(),
+                start_key_lens.as_ptr(),
+                limit_keys.as_ptr(),
+                limit_key_lens.as_ptr(),
+            ))
+        };
+        let inner = NonNull::new(raw)
+            .ok_or_else(|| Error::new("failed to allocate table properties collection".into()))?;
+        Ok(unsafe { TablePropertiesCollection::from_raw(inner) })
     }
 
     /// Iterate over batches of write operations since a given sequence.

@@ -11,25 +11,38 @@
 // limitations under the License.
 //
 
-//! Read only properties of a single SST file.
+//! Read-only SST table properties, custom collectors, and DB table property queries.
 //!
 //! [`TableProperties`] is the wrapper over RocksDB's `TableProperties`: the sizes, counts,
-//! and names recorded when the file was written, plus anything a `TablePropertiesCollector`
+//! and names recorded when the file was written, plus anything a [`TablePropertiesCollector`]
 //! added on top.
 //!
-//! You never build or own one of these. RocksDB hands out a borrowed pointer from a flush
-//! job info, a compaction job info, or an external file ingestion info, and the properties
-//! stay alive only as long as that event object does. The `'a` lifetime ties the wrapper
-//! and every byte slice it hands back to that borrow, so nothing here outlives the callback
-//! it came from.
+//! You obtain a [`TableProperties`] either borrowed from an event listener callback (flush,
+//! compaction, or external file ingestion) or from a [`TablePropertiesCollection`] returned
+//! by [`DBCommon::get_properties_of_all_tables`](crate::DBCommon::get_properties_of_all_tables)
+//! and [`DBCommon::get_properties_of_tables_in_range`](crate::DBCommon::get_properties_of_tables_in_range).
+//! The `'a` lifetime ties the wrapper and every byte slice it hands back to that owner, so
+//! nothing here outlives the callback or collection it came from.
+//!
+//! To attach custom properties when SST files are built, implement
+//! [`TablePropertiesCollector`] and [`TablePropertiesCollectorFactory`] and register the
+//! factory with
+//! [`Options::add_table_properties_collector_factory`](crate::Options::add_table_properties_collector_factory).
 //!
 //! String-like getters return raw bytes rather than `str`. RocksDB does not guarantee UTF-8
 //! for user collected properties, and the built in names are only ASCII by convention. The
 //! slices point straight into the C++ strings, so reading them copies and allocates nothing.
 
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process;
+use std::ptr::{self, NonNull};
 
-use libc::c_char;
+use libc::{c_char, c_uchar, c_void};
 
 use crate::ffi;
 use crate::ffi_util::bytes_from_raw;
@@ -445,5 +458,568 @@ impl<'a> TableProperties<'a> {
                 bytes_from_raw(value_ptr, value_len),
             ))
         }
+    }
+}
+
+/// Kind of internal entry passed to [`TablePropertiesCollector::add_user_key`].
+///
+/// Maps onto `rocksdb::EntryType` in `rocksdb/types.h`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[repr(u32)]
+pub enum TablePropertiesEntryType {
+    Put = 0,
+    Delete = 1,
+    SingleDelete = 2,
+    Merge = 3,
+    RangeDeletion = 4,
+    BlobIndex = 5,
+    DeleteWithTimestamp = 6,
+    WideColumnEntity = 7,
+    TimedPut = 8,
+    Other = 9,
+}
+
+impl TablePropertiesEntryType {
+    fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Put,
+            1 => Self::Delete,
+            2 => Self::SingleDelete,
+            3 => Self::Merge,
+            4 => Self::RangeDeletion,
+            5 => Self::BlobIndex,
+            6 => Self::DeleteWithTimestamp,
+            7 => Self::WideColumnEntity,
+            8 => Self::TimedPut,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Context handed to [`TablePropertiesCollectorFactory::create`] when RocksDB
+/// starts building an SST file.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct TablePropertiesCollectorContext {
+    column_family_id: u32,
+    level_at_creation: i32,
+    num_levels: i32,
+}
+
+impl TablePropertiesCollectorContext {
+    /// Sentinel value returned by [`Self::column_family_id`] when the column
+    /// family is unknown (matches `TablePropertiesCollectorFactory::Context::kUnknownColumnFamily`).
+    pub const UNKNOWN_COLUMN_FAMILY: u32 = i32::MAX as u32;
+
+    /// ID of the column family the SST file is being created for, or
+    /// [`Self::UNKNOWN_COLUMN_FAMILY`] when unknown.
+    pub fn column_family_id(&self) -> u32 {
+        self.column_family_id
+    }
+
+    /// LSM level at which the SST file is being created, or `None` when unknown.
+    pub fn level_at_creation(&self) -> Option<i32> {
+        (self.level_at_creation >= 0).then_some(self.level_at_creation)
+    }
+
+    /// Total number of LSM levels configured for the column family, or `None`
+    /// when unknown.
+    pub fn num_levels(&self) -> Option<i32> {
+        (self.num_levels >= 0).then_some(self.num_levels)
+    }
+
+    fn from_raw(raw: &ffi::rust_rocksdb_table_properties_collector_context_t) -> Self {
+        Self {
+            column_family_id: raw.column_family_id,
+            level_at_creation: raw.level_at_creation,
+            num_levels: raw.num_levels,
+        }
+    }
+}
+
+/// Collects user-defined properties while RocksDB builds a single SST file.
+///
+/// RocksDB creates one collector per table via
+/// [`TablePropertiesCollectorFactory::create`] and invokes its methods
+/// sequentially, so implementations do not need to be `Sync`. They must be
+/// `Send` because an SST builder (such as [`SstFileWriter`](crate::SstFileWriter))
+/// can move between threads.
+///
+/// Panics inside any callback abort the process rather than unwinding across
+/// FFI into C++.
+pub trait TablePropertiesCollector: Send {
+    /// Called for each user key/value entry inserted into the table.
+    ///
+    /// Returning `Err` reports a non-OK `Status` back to RocksDB (which logs
+    /// the error and continues building the table, per RocksDB's
+    /// `TablePropertiesCollector` contract).
+    fn add_user_key(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        entry_type: TablePropertiesEntryType,
+        seq: u64,
+        file_size: u64,
+    ) -> Result<(), String>;
+
+    /// Called once after all entries have been added so the collector can emit
+    /// its final user-collected properties.
+    ///
+    /// Properties inserted into `properties` are stored in the SST's property
+    /// block and can later be read via
+    /// [`TableProperties::user_collected_properties`]. Returning `Err` tells
+    /// RocksDB not to write this collector's properties to the table.
+    fn finish(&mut self, properties: &mut BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String>;
+
+    /// Returns human-readable properties for logging.
+    ///
+    /// RocksDB only calls this after [`Self::finish`] succeeds. Defaults to an
+    /// empty map.
+    fn readable_properties(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        BTreeMap::new()
+    }
+
+    /// Returns whether RocksDB should mark the resulting SST file for further
+    /// compaction.
+    ///
+    /// Defaults to `false`.
+    fn need_compact(&self) -> bool {
+        false
+    }
+
+    /// Returns a name identifying this collector.
+    fn name(&self) -> &CStr;
+}
+
+/// Factory that creates [`TablePropertiesCollector`] instances for new SST
+/// files.
+///
+/// Register a factory with
+/// [`Options::add_table_properties_collector_factory`](crate::Options::add_table_properties_collector_factory).
+/// RocksDB may invoke [`Self::create`] concurrently from multiple flush and
+/// compaction threads, so implementations must be `Send + Sync`.
+///
+/// Panics inside any callback abort the process rather than unwinding across
+/// FFI into C++.
+///
+/// A factory must be `Send`:
+///
+/// ```compile_fail,E0277
+/// use std::collections::BTreeMap;
+/// use std::ffi::CStr;
+/// use std::sync::MutexGuard;
+/// use rust_rocksdb::table_properties::{
+///     TablePropertiesCollector, TablePropertiesCollectorContext,
+///     TablePropertiesCollectorFactory, TablePropertiesEntryType,
+/// };
+///
+/// struct DummyCollector;
+/// impl TablePropertiesCollector for DummyCollector {
+///     fn add_user_key(
+///         &mut self,
+///         _key: &[u8],
+///         _value: &[u8],
+///         _entry_type: TablePropertiesEntryType,
+///         _seq: u64,
+///         _file_size: u64,
+///     ) -> Result<(), String> {
+///         Ok(())
+///     }
+///     fn finish(&mut self, _props: &mut BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String> {
+///         Ok(())
+///     }
+///     fn name(&self) -> &CStr {
+///         c"DummyCollector"
+///     }
+/// }
+///
+/// struct Factory(MutexGuard<'static, ()>);
+/// impl TablePropertiesCollectorFactory for Factory {
+///     type Collector = DummyCollector;
+///     fn create(&self, _ctx: TablePropertiesCollectorContext) -> Option<Self::Collector> {
+///         Some(DummyCollector)
+///     }
+///     fn name(&self) -> &CStr {
+///         c"Factory"
+///     }
+/// }
+/// ```
+///
+/// And `Sync`:
+///
+/// ```compile_fail,E0277
+/// use std::cell::Cell;
+/// use std::collections::BTreeMap;
+/// use std::ffi::CStr;
+/// use rust_rocksdb::table_properties::{
+///     TablePropertiesCollector, TablePropertiesCollectorContext,
+///     TablePropertiesCollectorFactory, TablePropertiesEntryType,
+/// };
+///
+/// struct DummyCollector;
+/// impl TablePropertiesCollector for DummyCollector {
+///     fn add_user_key(
+///         &mut self,
+///         _key: &[u8],
+///         _value: &[u8],
+///         _entry_type: TablePropertiesEntryType,
+///         _seq: u64,
+///         _file_size: u64,
+///     ) -> Result<(), String> {
+///         Ok(())
+///     }
+///     fn finish(&mut self, _props: &mut BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String> {
+///         Ok(())
+///     }
+///     fn name(&self) -> &CStr {
+///         c"DummyCollector"
+///     }
+/// }
+///
+/// struct Factory(Cell<u32>);
+/// impl TablePropertiesCollectorFactory for Factory {
+///     type Collector = DummyCollector;
+///     fn create(&self, _ctx: TablePropertiesCollectorContext) -> Option<Self::Collector> {
+///         Some(DummyCollector)
+///     }
+///     fn name(&self) -> &CStr {
+///         c"Factory"
+///     }
+/// }
+/// ```
+pub trait TablePropertiesCollectorFactory: Send + Sync {
+    type Collector: TablePropertiesCollector;
+
+    /// Creates a collector for an SST file being built, or returns `None` to
+    /// decline collecting properties for that file.
+    ///
+    /// RocksDB may call this concurrently from multiple threads.
+    fn create(&self, context: TablePropertiesCollectorContext) -> Option<Self::Collector>;
+
+    /// Returns a name identifying this factory.
+    fn name(&self) -> &CStr;
+}
+
+unsafe extern "C" fn factory_destructor_callback<F: TablePropertiesCollectorFactory>(
+    raw_self: *mut c_void,
+) {
+    if catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(raw_self.cast::<F>()));
+    }))
+    .is_err()
+    {
+        process::abort();
+    }
+}
+
+unsafe extern "C" fn factory_create_collector_callback<F: TablePropertiesCollectorFactory>(
+    raw_self: *mut c_void,
+    raw_context: *const ffi::rust_rocksdb_table_properties_collector_context_t,
+) -> *mut c_void {
+    let factory = unsafe { &*raw_self.cast_const().cast::<F>() };
+    let context = if raw_context.is_null() {
+        TablePropertiesCollectorContext {
+            column_family_id: TablePropertiesCollectorContext::UNKNOWN_COLUMN_FAMILY,
+            level_at_creation: -1,
+            num_levels: -1,
+        }
+    } else {
+        TablePropertiesCollectorContext::from_raw(unsafe { &*raw_context })
+    };
+
+    match catch_unwind(AssertUnwindSafe(|| factory.create(context))) {
+        Ok(Some(collector)) => Box::into_raw(Box::new(collector)).cast::<c_void>(),
+        Ok(None) => ptr::null_mut(),
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn factory_name_callback<F: TablePropertiesCollectorFactory>(
+    raw_self: *mut c_void,
+) -> *const c_char {
+    let factory = unsafe { &*raw_self.cast_const().cast::<F>() };
+    match catch_unwind(AssertUnwindSafe(|| factory.name().as_ptr())) {
+        Ok(ptr) => ptr,
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn collector_destructor_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+) {
+    if catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(raw_self.cast::<C>()));
+    }))
+    .is_err()
+    {
+        process::abort();
+    }
+}
+
+unsafe extern "C" fn collector_add_user_key_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+    key: *const c_char,
+    key_len: usize,
+    value: *const c_char,
+    value_len: usize,
+    entry_type: u32,
+    seq: u64,
+    file_size: u64,
+    status: *mut ffi::rust_rocksdb_status_t,
+) {
+    let collector = unsafe { &mut *raw_self.cast::<C>() };
+    let key = unsafe { bytes_from_raw(key, key_len) };
+    let value = unsafe { bytes_from_raw(value, value_len) };
+    let entry_type = TablePropertiesEntryType::from_raw(entry_type);
+
+    match catch_unwind(AssertUnwindSafe(|| {
+        collector.add_user_key(key, value, entry_type, seq, file_size)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => unsafe {
+            ffi::rust_rocksdb_status_set_aborted(status, msg.as_ptr().cast::<c_char>(), msg.len());
+        },
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn collector_finish_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+    sink: *mut ffi::rust_rocksdb_table_properties_sink_t,
+    status: *mut ffi::rust_rocksdb_status_t,
+) {
+    let collector = unsafe { &mut *raw_self.cast::<C>() };
+    let mut properties = BTreeMap::new();
+
+    match catch_unwind(AssertUnwindSafe(|| collector.finish(&mut properties))) {
+        Ok(Ok(())) => {
+            for (k, v) in properties {
+                unsafe {
+                    ffi::rust_rocksdb_table_properties_sink_add(
+                        sink,
+                        k.as_ptr().cast::<c_char>(),
+                        k.len(),
+                        v.as_ptr().cast::<c_char>(),
+                        v.len(),
+                    );
+                }
+            }
+        }
+        Ok(Err(msg)) => unsafe {
+            ffi::rust_rocksdb_status_set_aborted(status, msg.as_ptr().cast::<c_char>(), msg.len());
+        },
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn collector_readable_properties_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+    sink: *mut ffi::rust_rocksdb_table_properties_sink_t,
+) {
+    let collector = unsafe { &*raw_self.cast_const().cast::<C>() };
+
+    match catch_unwind(AssertUnwindSafe(|| collector.readable_properties())) {
+        Ok(properties) => {
+            for (k, v) in properties {
+                unsafe {
+                    ffi::rust_rocksdb_table_properties_sink_add(
+                        sink,
+                        k.as_ptr().cast::<c_char>(),
+                        k.len(),
+                        v.as_ptr().cast::<c_char>(),
+                        v.len(),
+                    );
+                }
+            }
+        }
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn collector_need_compact_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+) -> c_uchar {
+    let collector = unsafe { &*raw_self.cast_const().cast::<C>() };
+    match catch_unwind(AssertUnwindSafe(|| collector.need_compact())) {
+        Ok(need) => c_uchar::from(need),
+        Err(_) => process::abort(),
+    }
+}
+
+unsafe extern "C" fn collector_name_callback<C: TablePropertiesCollector>(
+    raw_self: *mut c_void,
+) -> *const c_char {
+    let collector = unsafe { &*raw_self.cast_const().cast::<C>() };
+    match catch_unwind(AssertUnwindSafe(|| collector.name().as_ptr())) {
+        Ok(ptr) => ptr,
+        Err(_) => process::abort(),
+    }
+}
+
+pub(crate) fn create_collector_factory<F>(
+    factory: F,
+) -> NonNull<ffi::rust_rocksdb_table_properties_collector_factory_t>
+where
+    F: TablePropertiesCollectorFactory + 'static,
+{
+    let raw_state = Box::into_raw(Box::new(factory)).cast::<c_void>();
+    let raw_factory = unsafe {
+        ffi::rust_rocksdb_table_properties_collector_factory_create(
+            raw_state,
+            Some(factory_destructor_callback::<F>),
+            Some(factory_create_collector_callback::<F>),
+            Some(factory_name_callback::<F>),
+            Some(collector_destructor_callback::<F::Collector>),
+            Some(collector_add_user_key_callback::<F::Collector>),
+            Some(collector_finish_callback::<F::Collector>),
+            Some(collector_readable_properties_callback::<F::Collector>),
+            Some(collector_need_compact_callback::<F::Collector>),
+            Some(collector_name_callback::<F::Collector>),
+        )
+    };
+    if let Some(factory_ptr) = NonNull::new(raw_factory) {
+        factory_ptr
+    } else {
+        // The C wrapper guarantees `destructor` is not called when allocation fails.
+        unsafe {
+            drop(Box::from_raw(raw_state.cast::<F>()));
+        }
+        panic!("failed to allocate RocksDB TablePropertiesCollectorFactory");
+    }
+}
+
+/// Owned collection of SST table properties returned by
+/// [`DBCommon::get_properties_of_all_tables`](crate::DBCommon::get_properties_of_all_tables)
+/// and related methods.
+///
+/// Each entry pairs an SST file path (as raw bytes, matching RocksDB's
+/// `TablePropertiesCollection` keys) with its [`TableProperties`], borrowed
+/// from this collection. Entries are yielded in unspecified order.
+pub struct TablePropertiesCollection {
+    inner: NonNull<ffi::rust_rocksdb_table_properties_collection_t>,
+}
+
+impl TablePropertiesCollection {
+    pub(crate) unsafe fn from_raw(
+        inner: NonNull<ffi::rust_rocksdb_table_properties_collection_t>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Number of SST tables in this collection.
+    pub fn len(&self) -> usize {
+        unsafe { ffi::rust_rocksdb_table_properties_collection_len(self.inner.as_ptr()) }
+    }
+
+    /// Returns `true` if this collection contains no tables.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the file name and [`TableProperties`] at `index`, or `None` if
+    /// `index >= self.len()`.
+    pub fn get(&self, index: usize) -> Option<(&[u8], TableProperties<'_>)> {
+        let mut name_len: usize = 0;
+        unsafe {
+            let name_ptr = ffi::rust_rocksdb_table_properties_collection_name_at(
+                self.inner.as_ptr(),
+                index,
+                &raw mut name_len,
+            );
+            if name_ptr.is_null() {
+                return None;
+            }
+            let props_ptr = ffi::rust_rocksdb_table_properties_collection_properties_at(
+                self.inner.as_ptr(),
+                index,
+            );
+            if props_ptr.is_null() {
+                return None;
+            }
+            Some((
+                bytes_from_raw(name_ptr, name_len),
+                TableProperties::from_ptr(props_ptr),
+            ))
+        }
+    }
+
+    /// Iterates over `(file_name, TableProperties)` pairs in this collection.
+    pub fn iter(&self) -> TablePropertiesCollectionIter<'_> {
+        TablePropertiesCollectionIter {
+            collection: self,
+            range: 0..self.len(),
+        }
+    }
+}
+
+impl Drop for TablePropertiesCollection {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::rust_rocksdb_table_properties_collection_destroy(self.inner.as_ptr());
+        }
+    }
+}
+
+// `rust_rocksdb_table_properties_collection_t` holds a read-only
+// `std::vector<std::pair<std::string, std::shared_ptr<const TableProperties>>>`.
+// Reading entries is purely `const` and dropping the `shared_ptr`s uses atomic
+// refcounts with no thread affinity.
+unsafe impl Send for TablePropertiesCollection {}
+unsafe impl Sync for TablePropertiesCollection {}
+
+/// Iterator over the `(file_name, TableProperties)` entries of a
+/// [`TablePropertiesCollection`].
+pub struct TablePropertiesCollectionIter<'a> {
+    collection: &'a TablePropertiesCollection,
+    range: Range<usize>,
+}
+
+impl<'a> Iterator for TablePropertiesCollectionIter<'a> {
+    type Item = (&'a [u8], TableProperties<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let index = self.range.next()?;
+        let item = self.collection.get(index);
+        if item.is_none() {
+            self.range = 0..0;
+        }
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.range.size_hint()
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let index = self.range.nth(n)?;
+        let item = self.collection.get(index);
+        if item.is_none() {
+            self.range = 0..0;
+        }
+        item
+    }
+}
+
+impl DoubleEndedIterator for TablePropertiesCollectionIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let index = self.range.next_back()?;
+        let item = self.collection.get(index);
+        if item.is_none() {
+            self.range = 0..0;
+        }
+        item
+    }
+}
+
+impl ExactSizeIterator for TablePropertiesCollectionIter<'_> {}
+
+impl FusedIterator for TablePropertiesCollectionIter<'_> {}
+
+impl<'a> IntoIterator for &'a TablePropertiesCollection {
+    type Item = (&'a [u8], TableProperties<'a>);
+    type IntoIter = TablePropertiesCollectionIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }

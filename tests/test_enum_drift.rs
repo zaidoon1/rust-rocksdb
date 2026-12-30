@@ -34,7 +34,9 @@ use rust_rocksdb::event_listener::{
 };
 use rust_rocksdb::perf::PerfStatsLevel;
 use rust_rocksdb::statistics::StatsLevel;
-use rust_rocksdb::{BlockBasedIndexMode, EnvPriority, FileType, ReadIndex};
+use rust_rocksdb::{
+    BlockBasedIndexMode, EnvPriority, FileType, ReadIndex, TablePropertiesEntryType,
+};
 
 /// One entry of a C++ enum, with its computed value.
 #[derive(Debug, PartialEq, Eq)]
@@ -504,4 +506,52 @@ fn file_type_decodes_every_variant() {
     }
     // Anything past the last upstream value falls into the catch-all.
     assert_eq!(FileType::from(FileType::Unknown as i32), FileType::Unknown);
+}
+
+#[test]
+fn table_properties_entry_type_matches_the_cpp_header() {
+    let Some(header) = read_header("include/rocksdb/types.h") else {
+        return;
+    };
+    let cpp = parse_cpp_enum(&header, "enum EntryType");
+
+    assert_value(&cpp, "kEntryPut", TablePropertiesEntryType::Put as i64);
+    assert_value(
+        &cpp,
+        "kEntryDelete",
+        TablePropertiesEntryType::Delete as i64,
+    );
+    assert_value(
+        &cpp,
+        "kEntrySingleDelete",
+        TablePropertiesEntryType::SingleDelete as i64,
+    );
+    assert_value(&cpp, "kEntryMerge", TablePropertiesEntryType::Merge as i64);
+    assert_value(
+        &cpp,
+        "kEntryRangeDeletion",
+        TablePropertiesEntryType::RangeDeletion as i64,
+    );
+    assert_value(
+        &cpp,
+        "kEntryBlobIndex",
+        TablePropertiesEntryType::BlobIndex as i64,
+    );
+    assert_value(
+        &cpp,
+        "kEntryDeleteWithTimestamp",
+        TablePropertiesEntryType::DeleteWithTimestamp as i64,
+    );
+    assert_value(
+        &cpp,
+        "kEntryWideColumnEntity",
+        TablePropertiesEntryType::WideColumnEntity as i64,
+    );
+    assert_value(
+        &cpp,
+        "kEntryTimedPut",
+        TablePropertiesEntryType::TimedPut as i64,
+    );
+    assert_value(&cpp, "kEntryOther", TablePropertiesEntryType::Other as i64);
+    assert_eq!(cpp.len(), 10, "EntryType gained a variant: {cpp:?}");
 }

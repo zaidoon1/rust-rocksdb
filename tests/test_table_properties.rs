@@ -17,10 +17,15 @@
 
 mod util;
 
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rust_rocksdb::{
-    BlockBasedOptions, DB, FlushOptions, Options, SstFileWriter,
+    BlockBasedOptions, ColumnFamilyDescriptor, DB, FlushOptions, MergeOperands, Options, Range,
+    SstFileWriter, TablePropertiesCollector, TablePropertiesCollectorContext,
+    TablePropertiesCollectorFactory, TablePropertiesEntryType, WriteBatch,
     event_listener::{CompactionJobInfo, EventListener, FlushJobInfo, IngestionInfo},
     table_properties::TableProperties,
 };
@@ -928,4 +933,590 @@ fn table_properties_agree_across_two_reads_of_the_same_file() {
 /// Whether `haystack` contains `needle` as a contiguous run of bytes.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+const PROP_COUNTS_BINARY: &[u8] = b"test.entry_counts.bin";
+const PROP_CF_ID: &[u8] = b"test.cf_id";
+const PROP_BINARY_WITH_NUL: &[u8] = b"test.binary\0key";
+const PROP_READABLE_SUMMARY: &[u8] = b"test.summary";
+
+#[derive(Default)]
+struct EntryCountsCollector {
+    cf_id: u32,
+    puts: u64,
+    deletes: u64,
+    single_deletes: u64,
+    merges: u64,
+    range_deletions: u64,
+    other: u64,
+    max_seq: u64,
+    last_file_size: u64,
+}
+
+impl EntryCountsCollector {
+    fn encode_counts(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40);
+        out.extend_from_slice(&self.puts.to_le_bytes());
+        out.extend_from_slice(&self.deletes.to_le_bytes());
+        out.extend_from_slice(&self.single_deletes.to_le_bytes());
+        out.extend_from_slice(&self.merges.to_le_bytes());
+        out.extend_from_slice(&self.range_deletions.to_le_bytes());
+        out
+    }
+
+    fn decode_counts(bytes: &[u8]) -> (u64, u64, u64, u64, u64) {
+        assert_eq!(bytes.len(), 40);
+        let read_u64 =
+            |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        (
+            read_u64(0),
+            read_u64(8),
+            read_u64(16),
+            read_u64(24),
+            read_u64(32),
+        )
+    }
+}
+
+impl TablePropertiesCollector for EntryCountsCollector {
+    fn add_user_key(
+        &mut self,
+        _key: &[u8],
+        _value: &[u8],
+        entry_type: TablePropertiesEntryType,
+        seq: u64,
+        file_size: u64,
+    ) -> Result<(), String> {
+        match entry_type {
+            TablePropertiesEntryType::Put => self.puts += 1,
+            TablePropertiesEntryType::Delete => self.deletes += 1,
+            TablePropertiesEntryType::SingleDelete => self.single_deletes += 1,
+            TablePropertiesEntryType::Merge => self.merges += 1,
+            TablePropertiesEntryType::RangeDeletion => self.range_deletions += 1,
+            _ => self.other += 1,
+        }
+        self.max_seq = self.max_seq.max(seq);
+        self.last_file_size = file_size;
+        Ok(())
+    }
+
+    fn finish(&mut self, properties: &mut BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String> {
+        properties.insert(PROP_COUNTS_BINARY.to_vec(), self.encode_counts());
+        properties.insert(PROP_CF_ID.to_vec(), self.cf_id.to_le_bytes().to_vec());
+        // Exercise arbitrary binary data containing embedded NUL bytes.
+        properties.insert(PROP_BINARY_WITH_NUL.to_vec(), b"val\0with\0nuls".to_vec());
+        Ok(())
+    }
+
+    fn readable_properties(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        BTreeMap::from([(
+            PROP_READABLE_SUMMARY.to_vec(),
+            format!(
+                "puts={},dels={},sdels={},merges={},rdels={}",
+                self.puts, self.deletes, self.single_deletes, self.merges, self.range_deletions
+            )
+            .into_bytes(),
+        )])
+    }
+
+    fn name(&self) -> &CStr {
+        c"EntryCountsCollector"
+    }
+}
+
+struct EntryCountsFactory {
+    created: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    skip_cf_id: Option<u32>,
+}
+
+impl EntryCountsFactory {
+    fn new(created: Arc<AtomicUsize>, dropped: Arc<AtomicUsize>) -> Self {
+        Self {
+            created,
+            dropped,
+            skip_cf_id: None,
+        }
+    }
+}
+
+impl Drop for EntryCountsFactory {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl TablePropertiesCollectorFactory for EntryCountsFactory {
+    type Collector = EntryCountsCollector;
+
+    fn create(&self, context: TablePropertiesCollectorContext) -> Option<Self::Collector> {
+        if self.skip_cf_id == Some(context.column_family_id()) {
+            return None;
+        }
+        self.created.fetch_add(1, Ordering::SeqCst);
+        Some(EntryCountsCollector {
+            cf_id: context.column_family_id(),
+            ..Default::default()
+        })
+    }
+
+    fn name(&self) -> &CStr {
+        c"EntryCountsFactory"
+    }
+}
+
+fn find_user_prop<'a>(props: &'a TableProperties<'a>, key: &[u8]) -> Option<&'a [u8]> {
+    props
+        .user_collected_properties()
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+fn concat_merge(
+    _new_key: &[u8],
+    existing_val: Option<&[u8]>,
+    operands: &MergeOperands,
+) -> Option<Vec<u8>> {
+    let mut result = existing_val.map_or_else(Vec::new, <[u8]>::to_vec);
+    for op in operands {
+        result.extend_from_slice(op);
+    }
+    Some(result)
+}
+
+#[test]
+fn custom_collector_counts_all_entry_types_and_queries_all_tables() {
+    let path = DBPath::new("_rust_rocksdb_tpc_entry_types");
+    let capture = Capture::default();
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let mut opts = base_options(&capture);
+    opts.set_merge_operator_associative("concat_merge", concat_merge);
+    opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+        Arc::clone(&created),
+        Arc::clone(&dropped),
+    ));
+
+    let db = DB::open(&opts, &path).unwrap();
+
+    // Empty DB has no SST tables yet.
+    let empty_props = db.get_properties_of_all_tables().unwrap();
+    assert!(empty_props.is_empty());
+    assert_eq!(empty_props.len(), 0);
+    assert!(empty_props.get(0).is_none());
+    assert_eq!(empty_props.iter().count(), 0);
+
+    // Write entries covering Put, Delete, SingleDelete, Merge, and RangeDeletion.
+    let mut batch = WriteBatch::default();
+    batch.put(b"a_put1", b"v1");
+    batch.put(b"a_put2", b"v2");
+    batch.put(b"a_put3", b"v3");
+    batch.delete(b"b_del1");
+    batch.delete(b"b_del2");
+    batch.single_delete(b"c_sdel1");
+    batch.merge(b"d_merge1", b"m1");
+    batch.merge(b"d_merge2", b"m2");
+    batch.delete_range(b"e_a", b"e_z");
+    db.write(&batch).unwrap();
+    db.flush_opt(&flush_opts()).unwrap();
+
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+
+    // Verify readable_properties on the flush event listener callback.
+    let flushes = capture.flushes();
+    assert_eq!(flushes.len(), 1);
+    assert_eq!(
+        flushes[0].props.property_collectors_names,
+        b"[EntryCountsFactory]"
+    );
+    assert_eq!(
+        flushes[0].props.readable,
+        vec![(
+            PROP_READABLE_SUMMARY.to_vec(),
+            b"puts=3,dels=2,sdels=1,merges=2,rdels=1".to_vec()
+        )]
+    );
+
+    // Verify get_properties_of_all_tables returns the SST and custom binary properties.
+    let all = db.get_properties_of_all_tables().unwrap();
+    assert!(!all.is_empty());
+    assert_eq!(all.len(), 1);
+    assert!(all.get(1).is_none());
+
+    let (name, props) = all.get(0).unwrap();
+    assert!(!name.is_empty());
+    let counts_bytes = find_user_prop(&props, PROP_COUNTS_BINARY).unwrap();
+    assert_eq!(
+        EntryCountsCollector::decode_counts(counts_bytes),
+        (3, 2, 1, 2, 1)
+    );
+    let cf_id_bytes = find_user_prop(&props, PROP_CF_ID).unwrap();
+    assert_eq!(u32::from_le_bytes(cf_id_bytes.try_into().unwrap()), 0);
+    assert_eq!(
+        find_user_prop(&props, PROP_BINARY_WITH_NUL),
+        Some(b"val\0with\0nuls".as_slice())
+    );
+
+    // Verify IntoIterator and DoubleEndedIterator agree with get().
+    let iter_names: Vec<Vec<u8>> = (&all).into_iter().map(|(n, _)| n.to_vec()).collect();
+    let rev_names: Vec<Vec<u8>> = all.iter().rev().map(|(n, _)| n.to_vec()).collect();
+    assert_eq!(iter_names, vec![name.to_vec()]);
+    assert_eq!(rev_names, iter_names);
+
+    drop(all);
+    drop(db);
+    drop(opts);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn get_properties_of_all_tables_cf_and_skip_by_cf_id() {
+    let path = DBPath::new("_rust_rocksdb_tpc_cf");
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+    db_opts.set_disable_auto_compactions(true);
+
+    let mut cf_a_opts = Options::default();
+    cf_a_opts.set_disable_auto_compactions(true);
+    cf_a_opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+        Arc::clone(&created),
+        Arc::clone(&dropped),
+    ));
+
+    // CF "cf_skip" declines collection on its own CF id (which will be 2).
+    let mut cf_skip_opts = Options::default();
+    cf_skip_opts.set_disable_auto_compactions(true);
+    let mut skip_factory = EntryCountsFactory::new(Arc::clone(&created), Arc::clone(&dropped));
+    skip_factory.skip_cf_id = Some(2);
+    cf_skip_opts.add_table_properties_collector_factory(skip_factory);
+
+    let cfs = vec![
+        ColumnFamilyDescriptor::new("default", Options::default()),
+        ColumnFamilyDescriptor::new("cf_a", cf_a_opts),
+        ColumnFamilyDescriptor::new("cf_skip", cf_skip_opts),
+    ];
+
+    let db = DB::open_cf_descriptors(&db_opts, &path, cfs).unwrap();
+    let cf_a = db.cf_handle("cf_a").unwrap();
+    let cf_skip = db.cf_handle("cf_skip").unwrap();
+
+    for i in 0..5 {
+        db.put_cf(&cf_a, format!("ak{i}"), format!("av{i}"))
+            .unwrap();
+    }
+    db.flush_cf(&cf_a).unwrap();
+
+    for i in 0..3 {
+        db.put_cf(&cf_skip, format!("sk{i}"), format!("sv{i}"))
+            .unwrap();
+    }
+    db.flush_cf(&cf_skip).unwrap();
+
+    // Default CF has no SSTs.
+    assert!(db.get_properties_of_all_tables().unwrap().is_empty());
+
+    // cf_a has 1 SST with 5 puts and CF id 1.
+    let props_a = db.get_properties_of_all_tables_cf(&cf_a).unwrap();
+    assert_eq!(props_a.len(), 1);
+    let (_, p_a) = props_a.get(0).unwrap();
+    assert_eq!(
+        EntryCountsCollector::decode_counts(find_user_prop(&p_a, PROP_COUNTS_BINARY).unwrap()),
+        (5, 0, 0, 0, 0)
+    );
+    assert_eq!(
+        u32::from_le_bytes(
+            find_user_prop(&p_a, PROP_CF_ID)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
+
+    // cf_skip declined collection via returning None, so custom properties are absent.
+    let props_skip = db.get_properties_of_all_tables_cf(&cf_skip).unwrap();
+    assert_eq!(props_skip.len(), 1);
+    let (_, p_skip) = props_skip.get(0).unwrap();
+    assert!(find_user_prop(&p_skip, PROP_COUNTS_BINARY).is_none());
+}
+
+#[test]
+fn get_properties_of_tables_in_range_and_cf_filter_by_key_range() {
+    let path = DBPath::new("_rust_rocksdb_tpc_in_range");
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let mut db_opts = Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+    db_opts.set_disable_auto_compactions(true);
+    db_opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+        Arc::clone(&created),
+        Arc::clone(&dropped),
+    ));
+
+    let mut cf_opts = Options::default();
+    cf_opts.set_disable_auto_compactions(true);
+    cf_opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+        Arc::clone(&created),
+        Arc::clone(&dropped),
+    ));
+
+    let cfs = vec![
+        ColumnFamilyDescriptor::new("default", db_opts.clone()),
+        ColumnFamilyDescriptor::new("other", cf_opts),
+    ];
+
+    let db = DB::open_cf_descriptors(&db_opts, &path, cfs).unwrap();
+    let other_cf = db.cf_handle("other").unwrap();
+
+    // Create 3 disjoint SST files in default CF: [a0..a9], [m0..m9], [z0..z9].
+    for i in 0..10 {
+        db.put(format!("a{i}"), b"v").unwrap();
+    }
+    db.flush_opt(&flush_opts()).unwrap();
+
+    for i in 0..10 {
+        db.put(format!("m{i}"), b"v").unwrap();
+    }
+    db.flush_opt(&flush_opts()).unwrap();
+
+    for i in 0..10 {
+        db.put(format!("z{i}"), b"v").unwrap();
+    }
+    db.flush_opt(&flush_opts()).unwrap();
+
+    // Create 2 disjoint SST files in "other" CF: [b0..b4], [y0..y4].
+    for i in 0..5 {
+        db.put_cf(&other_cf, format!("b{i}"), b"v").unwrap();
+    }
+    db.flush_cf(&other_cf).unwrap();
+
+    for i in 0..5 {
+        db.put_cf(&other_cf, format!("y{i}"), b"v").unwrap();
+    }
+    db.flush_cf(&other_cf).unwrap();
+
+    // Empty ranges slice returns empty collection.
+    assert!(
+        db.get_properties_of_tables_in_range(&[])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-overlapping range returns 0 tables.
+    let none = db
+        .get_properties_of_tables_in_range(&[Range::new(b"f0", b"g9")])
+        .unwrap();
+    assert_eq!(none.len(), 0);
+
+    // Single range overlapping only [m0..m9] returns 1 table.
+    let mid = db
+        .get_properties_of_tables_in_range(&[Range::new(b"m2", b"m5")])
+        .unwrap();
+    assert_eq!(mid.len(), 1);
+    let (_, mid_props) = mid.get(0).unwrap();
+    assert_eq!(mid_props.num_entries(), 10);
+    assert_eq!(
+        EntryCountsCollector::decode_counts(
+            find_user_prop(&mid_props, PROP_COUNTS_BINARY).unwrap()
+        ),
+        (10, 0, 0, 0, 0)
+    );
+
+    // Multi-range query matching [a0..a9] and [z0..z9] returns 2 tables.
+    let ends = db
+        .get_properties_of_tables_in_range(&[Range::new(b"a0", b"a1"), Range::new(b"z8", b"z9")])
+        .unwrap();
+    assert_eq!(ends.len(), 2);
+
+    // CF-scoped range query matches only [y0..y4] in "other" CF.
+    let cf_range = db
+        .get_properties_of_tables_in_range_cf(&other_cf, &[Range::new(b"y0", b"y9")])
+        .unwrap();
+    assert_eq!(cf_range.len(), 1);
+    let (_, cf_props) = cf_range.get(0).unwrap();
+    assert_eq!(
+        EntryCountsCollector::decode_counts(find_user_prop(&cf_props, PROP_COUNTS_BINARY).unwrap()),
+        (5, 0, 0, 0, 0)
+    );
+}
+
+#[test]
+fn options_clone_and_drop_keeps_collector_factory_alive_without_double_free() {
+    let path = DBPath::new("_rust_rocksdb_tpc_options_clone");
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let cloned_opts = {
+        let mut orig_opts = Options::default();
+        orig_opts.create_if_missing(true);
+        orig_opts.set_disable_auto_compactions(true);
+        orig_opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+            Arc::clone(&created),
+            Arc::clone(&dropped),
+        ));
+        let cloned = orig_opts.clone();
+        // Dropping original Options must not destroy the shared factory.
+        drop(orig_opts);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        cloned
+    };
+
+    let db = DB::open(&cloned_opts, &path).unwrap();
+    // Dropping the cloned Options after opening DB must also keep the factory alive.
+    drop(cloned_opts);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    for i in 0..4 {
+        db.put(format!("k{i}"), b"v").unwrap();
+    }
+    db.flush_opt(&flush_opts()).unwrap();
+
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+    let all = db.get_properties_of_all_tables().unwrap();
+    assert_eq!(all.len(), 1);
+    let (_, props) = all.get(0).unwrap();
+    assert_eq!(
+        EntryCountsCollector::decode_counts(find_user_prop(&props, PROP_COUNTS_BINARY).unwrap()),
+        (4, 0, 0, 0, 0)
+    );
+
+    drop(all);
+    drop(db);
+    // Once the DB closes, the last shared_ptr reference drops and the factory destructor runs once.
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+struct FailingCollector {
+    fail_add: bool,
+    fail_finish: bool,
+    readable_called: Arc<AtomicBool>,
+}
+
+impl TablePropertiesCollector for FailingCollector {
+    fn add_user_key(
+        &mut self,
+        _key: &[u8],
+        _value: &[u8],
+        _entry_type: TablePropertiesEntryType,
+        _seq: u64,
+        _file_size: u64,
+    ) -> Result<(), String> {
+        if self.fail_add {
+            Err("simulated add_user_key error".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish(&mut self, properties: &mut BTreeMap<Vec<u8>, Vec<u8>>) -> Result<(), String> {
+        properties.insert(
+            b"test.failing.prop".to_vec(),
+            b"should_not_persist".to_vec(),
+        );
+        if self.fail_finish {
+            Err("simulated finish error".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn readable_properties(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.readable_called.store(true, Ordering::SeqCst);
+        BTreeMap::from([(b"test.failing.readable".to_vec(), b"yes".to_vec())])
+    }
+
+    fn name(&self) -> &CStr {
+        c"FailingCollector"
+    }
+}
+
+struct FailingCollectorFactory {
+    fail_add: bool,
+    fail_finish: bool,
+    readable_called: Arc<AtomicBool>,
+}
+
+impl TablePropertiesCollectorFactory for FailingCollectorFactory {
+    type Collector = FailingCollector;
+
+    fn create(&self, _context: TablePropertiesCollectorContext) -> Option<Self::Collector> {
+        Some(FailingCollector {
+            fail_add: self.fail_add,
+            fail_finish: self.fail_finish,
+            readable_called: Arc::clone(&self.readable_called),
+        })
+    }
+
+    fn name(&self) -> &CStr {
+        c"FailingCollectorFactory"
+    }
+}
+
+#[test]
+fn collector_errors_and_multi_sst_compaction() {
+    let path = DBPath::new("_rust_rocksdb_tpc_errors_and_compaction");
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let readable_called = Arc::new(AtomicBool::new(false));
+
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.set_disable_auto_compactions(true);
+    // Register both a failing collector and a healthy collector together.
+    opts.add_table_properties_collector_factory(FailingCollectorFactory {
+        fail_add: true,
+        fail_finish: true,
+        readable_called: Arc::clone(&readable_called),
+    });
+    opts.add_table_properties_collector_factory(EntryCountsFactory::new(
+        Arc::clone(&created),
+        Arc::clone(&dropped),
+    ));
+
+    let db = DB::open(&opts, &path).unwrap();
+
+    // Flush 1: 3 puts.
+    for i in 0..3 {
+        db.put(format!("k{i}"), b"v1").unwrap();
+    }
+    db.flush_opt(&flush_opts()).unwrap();
+
+    // Flush 2: overwrite k0, delete k1, add k3.
+    db.put(b"k0", b"v2").unwrap();
+    db.delete(b"k1").unwrap();
+    db.put(b"k3", b"v2").unwrap();
+    db.flush_opt(&flush_opts()).unwrap();
+
+    let pre_compact = db.get_properties_of_all_tables().unwrap();
+    assert_eq!(pre_compact.len(), 2);
+    // Failing collector returned Err from finish(): its property must NOT be written,
+    // and RocksDB must not invoke its readable_properties().
+    assert!(!readable_called.load(Ordering::SeqCst));
+    for (_, props) in &pre_compact {
+        assert!(find_user_prop(&props, b"test.failing.prop").is_none());
+        assert!(find_user_prop(&props, PROP_COUNTS_BINARY).is_some());
+    }
+    drop(pre_compact);
+
+    // Compact all SSTs down to a single bottommost SST (k0, k2, k3 survive; k1 tombstone drops).
+    db.compact_range(None::<&[u8]>, None::<&[u8]>);
+
+    let post_compact = db.get_properties_of_all_tables().unwrap();
+    assert_eq!(post_compact.len(), 1);
+    let (_, compacted_props) = post_compact.get(0).unwrap();
+    assert!(find_user_prop(&compacted_props, b"test.failing.prop").is_none());
+    assert_eq!(
+        EntryCountsCollector::decode_counts(
+            find_user_prop(&compacted_props, PROP_COUNTS_BINARY).unwrap()
+        ),
+        (3, 0, 0, 0, 0)
+    );
+    // 2 flushes + 1 compaction output SST = 3 collectors created.
+    assert_eq!(created.load(Ordering::SeqCst), 3);
 }

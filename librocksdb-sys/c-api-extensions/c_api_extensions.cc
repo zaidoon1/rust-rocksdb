@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rocksdb/db.h"
@@ -32,6 +33,7 @@
 #include "rocksdb/listener.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/version.h"
 #include "rocksdb/write_batch.h"
 #ifndef RUST_ROCKSDB_SYSTEM_BACKEND
@@ -54,9 +56,13 @@ using ROCKSDB_NAMESPACE::Snapshot;
 using ROCKSDB_NAMESPACE::SliceParts;
 using ROCKSDB_NAMESPACE::Status;
 using ROCKSDB_NAMESPACE::SubcompactionJobInfo;
+using ROCKSDB_NAMESPACE::TableProperties;
+using ROCKSDB_NAMESPACE::TablePropertiesCollector;
+using ROCKSDB_NAMESPACE::TablePropertiesCollectorFactory;
 #ifndef RUST_ROCKSDB_SYSTEM_BACKEND
 using ROCKSDB_NAMESPACE::TransactionDB;
 #endif
+using ROCKSDB_NAMESPACE::UserCollectedProperties;
 using ROCKSDB_NAMESPACE::WriteStallInfo;
 using ROCKSDB_NAMESPACE::WriteBatch;
 using ROCKSDB_NAMESPACE::MemTableInfo;
@@ -130,6 +136,20 @@ extern "C" unsigned char rust_rocksdb_status_get_severity(
 
 extern "C" void rust_rocksdb_status_reset(rust_rocksdb_status_t* status) {
   *(status->rep) = Status::OK();
+}
+
+extern "C" void rust_rocksdb_status_set_aborted(rust_rocksdb_status_t* status,
+                                                const char* msg,
+                                                size_t msg_len) {
+  if (status == nullptr || status->rep == nullptr) {
+    return;
+  }
+  try {
+    *(status->rep) = Status::Aborted(
+        (msg != nullptr && msg_len > 0) ? Slice(msg, msg_len) : Slice());
+  } catch (...) {
+    *(status->rep) = Status::Aborted("error setting status");
+  }
 }
 
 extern "C" void rust_rocksdb_background_error_recovery_info_old_bg_error(
@@ -457,12 +477,12 @@ static DB* RustRocksDbRep(rocksdb_t* db) {
   return *reinterpret_cast<DB**>(db);
 }
 
-#ifndef RUST_ROCKSDB_SYSTEM_BACKEND
 static ColumnFamilyHandle* RustRocksDbColumnFamilyRep(
     rocksdb_column_family_handle_t* column_family) {
   return *reinterpret_cast<ColumnFamilyHandle**>(column_family);
 }
 
+#ifndef RUST_ROCKSDB_SYSTEM_BACKEND
 // `struct rocksdb_transactiondb_t { TransactionDB* rep; };` in c.cc.
 static DB* RustRocksDbTransactionDbRep(rocksdb_transactiondb_t* txn_db) {
   return *reinterpret_cast<TransactionDB**>(txn_db);
@@ -1359,4 +1379,358 @@ extern "C" unsigned char rust_rocksdb_iter_prepare_value(
                  ->PrepareValue()
              ? 1
              : 0;
+}
+
+// -----------------------------------------------------------------------------
+// TablePropertiesCollectorFactory and DB table properties queries
+//
+// `rocksdb_table_properties_t` is `struct { TableProperties rep; }` (db/c.cc),
+// so a `const TableProperties*` (including `shared_ptr<const TableProperties>::get()`)
+// is layout-compatible with `const rocksdb_table_properties_t*`, matching
+// `rocksdb_compactionjobinfo_table_properties_value_at` in `db/c.cc`.
+// -----------------------------------------------------------------------------
+
+struct rust_rocksdb_table_properties_sink_t {
+  UserCollectedProperties* properties;
+  Status status;
+};
+
+extern "C" void rust_rocksdb_table_properties_sink_add(
+    rust_rocksdb_table_properties_sink_t* sink, const char* key, size_t key_len,
+    const char* value, size_t value_len) {
+  if (sink == nullptr || sink->properties == nullptr || !sink->status.ok()) {
+    return;
+  }
+  try {
+    std::string k = (key != nullptr && key_len > 0) ? std::string(key, key_len)
+                                                    : std::string();
+    std::string v = (value != nullptr && value_len > 0)
+                        ? std::string(value, value_len)
+                        : std::string();
+    (*sink->properties)[std::move(k)] = std::move(v);
+  } catch (const std::exception& error) {
+    sink->status = Status::Aborted(error.what());
+  } catch (...) {
+    sink->status =
+        Status::Aborted("unknown C++ exception adding table property");
+  }
+}
+
+namespace {
+
+class RustTablePropertiesCollector final : public TablePropertiesCollector {
+ public:
+  void* state{};
+  void (*destructor)(void*){};
+  rust_rocksdb_tpc_add_user_key_cb add_user_key_cb{};
+  rust_rocksdb_tpc_finish_cb finish_cb{};
+  rust_rocksdb_tpc_readable_properties_cb readable_properties_cb{};
+  rust_rocksdb_tpc_need_compact_cb need_compact_cb{};
+  rust_rocksdb_tpc_name_cb name_cb{};
+
+  RustTablePropertiesCollector() = default;
+  RustTablePropertiesCollector(const RustTablePropertiesCollector&) = delete;
+  RustTablePropertiesCollector& operator=(const RustTablePropertiesCollector&) =
+      delete;
+
+  ~RustTablePropertiesCollector() override {
+    if (destructor != nullptr) {
+      destructor(state);
+    }
+  }
+
+  Status AddUserKey(const Slice& key, const Slice& value,
+                    ROCKSDB_NAMESPACE::EntryType type,
+                    ROCKSDB_NAMESPACE::SequenceNumber seq,
+                    uint64_t file_size) override {
+    if (add_user_key_cb == nullptr) {
+      return Status::OK();
+    }
+    Status status = Status::OK();
+    rust_rocksdb_status_t c_status = {&status};
+    add_user_key_cb(state, key.data(), key.size(), value.data(), value.size(),
+                    static_cast<uint32_t>(type), seq, file_size, &c_status);
+    return status;
+  }
+
+  Status Finish(UserCollectedProperties* properties) override {
+    if (finish_cb == nullptr || properties == nullptr) {
+      return Status::OK();
+    }
+    Status status = Status::OK();
+    rust_rocksdb_status_t c_status = {&status};
+    rust_rocksdb_table_properties_sink_t sink = {properties, Status::OK()};
+    finish_cb(state, &sink, &c_status);
+    if (!status.ok()) {
+      sink.status.PermitUncheckedError();
+      return status;
+    }
+    return sink.status;
+  }
+
+  UserCollectedProperties GetReadableProperties() const override {
+    UserCollectedProperties properties;
+    if (readable_properties_cb == nullptr) {
+      return properties;
+    }
+    rust_rocksdb_table_properties_sink_t sink = {&properties, Status::OK()};
+    readable_properties_cb(state, &sink);
+    sink.status.PermitUncheckedError();
+    return properties;
+  }
+
+  bool NeedCompact() const override {
+    if (need_compact_cb == nullptr) {
+      return false;
+    }
+    return need_compact_cb(state) != 0;
+  }
+
+  const char* Name() const override {
+    if (name_cb == nullptr) {
+      return "";
+    }
+    const char* name = name_cb(state);
+    return name != nullptr ? name : "";
+  }
+};
+
+class RustTablePropertiesCollectorFactory final
+    : public TablePropertiesCollectorFactory {
+ public:
+  void* state{};
+  void (*destructor)(void*){};
+  rust_rocksdb_tpc_factory_create_collector_cb create_collector_cb{};
+  rust_rocksdb_tpc_factory_name_cb name_cb{};
+  void (*collector_destructor)(void*){};
+  rust_rocksdb_tpc_add_user_key_cb collector_add_user_key_cb{};
+  rust_rocksdb_tpc_finish_cb collector_finish_cb{};
+  rust_rocksdb_tpc_readable_properties_cb collector_readable_properties_cb{};
+  rust_rocksdb_tpc_need_compact_cb collector_need_compact_cb{};
+  rust_rocksdb_tpc_name_cb collector_name_cb{};
+
+  RustTablePropertiesCollectorFactory() = default;
+  RustTablePropertiesCollectorFactory(
+      const RustTablePropertiesCollectorFactory&) = delete;
+  RustTablePropertiesCollectorFactory& operator=(
+      const RustTablePropertiesCollectorFactory&) = delete;
+
+  ~RustTablePropertiesCollectorFactory() override {
+    if (destructor != nullptr) {
+      destructor(state);
+    }
+  }
+
+  TablePropertiesCollector* CreateTablePropertiesCollector(
+      TablePropertiesCollectorFactory::Context context) override {
+    if (create_collector_cb == nullptr) {
+      return nullptr;
+    }
+    rust_rocksdb_table_properties_collector_context_t c_ctx{};
+    c_ctx.column_family_id = context.column_family_id;
+    c_ctx.level_at_creation = context.level_at_creation;
+    c_ctx.num_levels = context.num_levels;
+
+    void* collector_state = create_collector_cb(state, &c_ctx);
+    if (collector_state == nullptr) {
+      return nullptr;
+    }
+    RustTablePropertiesCollector* collector =
+        new (std::nothrow) RustTablePropertiesCollector();
+    if (collector == nullptr) {
+      if (collector_destructor != nullptr) {
+        collector_destructor(collector_state);
+      }
+      return nullptr;
+    }
+    collector->state = collector_state;
+    collector->destructor = collector_destructor;
+    collector->add_user_key_cb = collector_add_user_key_cb;
+    collector->finish_cb = collector_finish_cb;
+    collector->readable_properties_cb = collector_readable_properties_cb;
+    collector->need_compact_cb = collector_need_compact_cb;
+    collector->name_cb = collector_name_cb;
+    return collector;
+  }
+
+  const char* Name() const override {
+    if (name_cb == nullptr) {
+      return "";
+    }
+    const char* name = name_cb(state);
+    return name != nullptr ? name : "";
+  }
+};
+
+}  // namespace
+
+struct rust_rocksdb_table_properties_collector_factory_t {
+  std::shared_ptr<TablePropertiesCollectorFactory> rep;
+};
+
+extern "C" rust_rocksdb_table_properties_collector_factory_t*
+rust_rocksdb_table_properties_collector_factory_create(
+    void* state, void (*destructor)(void*),
+    rust_rocksdb_tpc_factory_create_collector_cb create_collector,
+    rust_rocksdb_tpc_factory_name_cb name, void (*collector_destructor)(void*),
+    rust_rocksdb_tpc_add_user_key_cb collector_add_user_key,
+    rust_rocksdb_tpc_finish_cb collector_finish,
+    rust_rocksdb_tpc_readable_properties_cb collector_readable_properties,
+    rust_rocksdb_tpc_need_compact_cb collector_need_compact,
+    rust_rocksdb_tpc_name_cb collector_name) {
+  try {
+    auto factory = std::make_shared<RustTablePropertiesCollectorFactory>();
+    auto wrapper =
+        std::make_unique<rust_rocksdb_table_properties_collector_factory_t>();
+    factory->state = state;
+    factory->destructor = destructor;
+    factory->create_collector_cb = create_collector;
+    factory->name_cb = name;
+    factory->collector_destructor = collector_destructor;
+    factory->collector_add_user_key_cb = collector_add_user_key;
+    factory->collector_finish_cb = collector_finish;
+    factory->collector_readable_properties_cb = collector_readable_properties;
+    factory->collector_need_compact_cb = collector_need_compact;
+    factory->collector_name_cb = collector_name;
+    wrapper->rep = std::move(factory);
+    return wrapper.release();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" void rust_rocksdb_table_properties_collector_factory_destroy(
+    rust_rocksdb_table_properties_collector_factory_t* factory) {
+  delete factory;
+}
+
+extern "C" void rust_rocksdb_options_add_table_properties_collector_factory(
+    rocksdb_options_t* opt,
+    rust_rocksdb_table_properties_collector_factory_t* factory) {
+  if (opt == nullptr || factory == nullptr) {
+    return;
+  }
+  try {
+    reinterpret_cast<Options*>(opt)
+        ->table_properties_collector_factories.push_back(factory->rep);
+  } catch (...) {
+    std::abort();
+  }
+}
+
+struct rust_rocksdb_table_properties_collection_t {
+  std::vector<std::pair<std::string, std::shared_ptr<const TableProperties>>>
+      entries;
+};
+
+static rust_rocksdb_table_properties_collection_t*
+RustWrapTablePropertiesCollection(
+    ROCKSDB_NAMESPACE::TablePropertiesCollection&& raw) {
+  auto result = std::make_unique<rust_rocksdb_table_properties_collection_t>();
+  result->entries.reserve(raw.size());
+  for (auto& entry : raw) {
+    if (entry.second != nullptr) {
+      result->entries.emplace_back(entry.first, std::move(entry.second));
+    }
+  }
+  return result.release();
+}
+
+extern "C" rust_rocksdb_table_properties_collection_t*
+rust_rocksdb_get_properties_of_all_tables(
+    rocksdb_t* db, rocksdb_column_family_handle_t* column_family,
+    char** errptr) {
+  rust_rocksdb_table_properties_collection_t* result = nullptr;
+  RustCatchInto(
+      errptr, "unknown C++ exception in DB::GetPropertiesOfAllTables", [&] {
+        DB* db_rep = RustRocksDbRep(db);
+        ColumnFamilyHandle* cf_rep =
+            column_family == nullptr
+                ? db_rep->DefaultColumnFamily()
+                : RustRocksDbColumnFamilyRep(column_family);
+        ROCKSDB_NAMESPACE::TablePropertiesCollection props;
+        const Status s = db_rep->GetPropertiesOfAllTables(cf_rep, &props);
+        if (!RustSaveError(errptr, s)) {
+          result = RustWrapTablePropertiesCollection(std::move(props));
+        }
+      });
+  return result;
+}
+
+extern "C" rust_rocksdb_table_properties_collection_t*
+rust_rocksdb_get_properties_of_tables_in_range(
+    rocksdb_t* db, rocksdb_column_family_handle_t* column_family,
+    size_t num_ranges, const char* const* start_keys,
+    const size_t* start_key_lens, const char* const* limit_keys,
+    const size_t* limit_key_lens, char** errptr) {
+  rust_rocksdb_table_properties_collection_t* result = nullptr;
+  RustCatchInto(
+      errptr, "unknown C++ exception in DB::GetPropertiesOfTablesInRange", [&] {
+        if (num_ranges == 0) {
+          result = new rust_rocksdb_table_properties_collection_t();
+          return;
+        }
+        DB* db_rep = RustRocksDbRep(db);
+        ColumnFamilyHandle* cf_rep =
+            column_family == nullptr
+                ? db_rep->DefaultColumnFamily()
+                : RustRocksDbColumnFamilyRep(column_family);
+        std::vector<ROCKSDB_NAMESPACE::Range> ranges;
+        ranges.reserve(num_ranges);
+        for (size_t i = 0; i < num_ranges; ++i) {
+          Slice start = start_key_lens[i] == 0
+                            ? Slice()
+                            : Slice(start_keys[i], start_key_lens[i]);
+          Slice limit = limit_key_lens[i] == 0
+                            ? Slice()
+                            : Slice(limit_keys[i], limit_key_lens[i]);
+          ranges.emplace_back(start, limit);
+        }
+        ROCKSDB_NAMESPACE::TablePropertiesCollection props;
+        const Status s = db_rep->GetPropertiesOfTablesInRange(
+            cf_rep, ranges.data(), ranges.size(), &props);
+        if (!RustSaveError(errptr, s)) {
+          result = RustWrapTablePropertiesCollection(std::move(props));
+        }
+      });
+  return result;
+}
+
+extern "C" size_t rust_rocksdb_table_properties_collection_len(
+    const rust_rocksdb_table_properties_collection_t* collection) {
+  if (collection == nullptr) {
+    return 0;
+  }
+  return collection->entries.size();
+}
+
+extern "C" const char* rust_rocksdb_table_properties_collection_name_at(
+    const rust_rocksdb_table_properties_collection_t* collection, size_t index,
+    size_t* name_len) {
+  if (name_len != nullptr) {
+    *name_len = 0;
+  }
+  if (collection == nullptr || index >= collection->entries.size()) {
+    return nullptr;
+  }
+  const std::string& name = collection->entries[index].first;
+  if (name_len != nullptr) {
+    *name_len = name.size();
+  }
+  return name.data();
+}
+
+extern "C" const rocksdb_table_properties_t*
+rust_rocksdb_table_properties_collection_properties_at(
+    const rust_rocksdb_table_properties_collection_t* collection, size_t index) {
+  if (collection == nullptr || index >= collection->entries.size()) {
+    return nullptr;
+  }
+  return reinterpret_cast<const rocksdb_table_properties_t*>(
+      collection->entries[index].second.get());
+}
+
+extern "C" void rust_rocksdb_table_properties_collection_destroy(
+    rust_rocksdb_table_properties_collection_t* collection) {
+  delete collection;
 }
